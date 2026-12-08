@@ -16,9 +16,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QListW
                                QPushButton, QSplitter, QVBoxLayout, QWidget)
 
 from .plots import export_dialog
+from .colors import C
 
-PALETTE = ["#2b7bb9", "#d35400", "#27ae60", "#8e44ad", "#c0392b", "#16a085", "#7f8c8d", "#f39c12",
-           "#2c3e50", "#e84393"]
 ORDER_STYLES = [Qt.SolidLine, Qt.DashLine, Qt.DotLine, Qt.DashDotLine, Qt.DashDotDotLine]
 ORDER_SYMBOLS = ["o", "s", "t", "d", "+", "x", "star", "p", "h", "t1"]
 MODES = ["Amplitude |X_h|", "Level re own fundamental (dBc)", "Harmonic FRF |Y_h / X_1,ref|"]
@@ -182,7 +181,7 @@ class HarmonicSweepView(QWidget):
                 default = (i != ref_i and i == (1 if ref_i == 0 else 0))
                 keep = it.text() in checked
                 it.setCheckState(Qt.Checked if (keep or (not checked and default)) else Qt.Unchecked)
-                it.setForeground(pg.mkColor(PALETTE[i % len(PALETTE)]))
+                it.setForeground(pg.mkColor(C.series[i % len(C.series)]))
                 self.chans.addItem(it)
             self.chans.blockSignals(False)
         self.names, self.units, self.ref_i = list(names), list(units), ref_i
@@ -237,7 +236,7 @@ class HarmonicSweepView(QWidget):
                 ok = np.isfinite(y) & np.isfinite(X)
                 if not ok.any():
                     continue
-                color = PALETTE[c % len(PALETTE)]
+                color = C.series[c % len(C.series)]
                 pen = pg.mkPen(color, width=1.6, style=ORDER_STYLES[oi % len(ORDER_STYLES)])
                 kw = dict(pen=pen, symbol=ORDER_SYMBOLS[(h - 1) % len(ORDER_SYMBOLS)], symbolSize=6,
                           symbolBrush=color, symbolPen=None)

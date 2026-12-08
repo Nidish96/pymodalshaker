@@ -26,7 +26,8 @@ from .strobed_view import StrobedView
 from .harmonic_sweep import HarmonicSweepView
 from .harmonics_view import HarmonicsView
 from ..frf import FRFResult
-from .plots import COLOR_A, COLOR_B, EST_COLORS, DualAxisPlot, FRFStack, export_dialog
+from .plots import DualAxisPlot, FRFStack, export_dialog
+from .colors import C, SOLID
 
 NONE_ITEM = "(none)"
 
@@ -144,15 +145,15 @@ class MeasurementTab(QWidget):
         # ---------------- run controls
         self.btn_start = QPushButton("▶  Start measurement")
         self.btn_start.setMinimumHeight(40)
-        self.btn_start.setStyleSheet("QPushButton { background:#1e8449; color:white; font-weight:bold; "
+        self.btn_start.setStyleSheet(f"QPushButton {{ background:{SOLID['go']}; color:white; font-weight:bold; "
                                      "border-radius:4px; padding:0 18px }"
-                                     "QPushButton:disabled { background:#95a5a6 }")
+                                     f"QPushButton:disabled {{ background:{C.muted} }}")
         self.btn_stop = QPushButton("■  Stop")
         self.btn_stop.setMinimumHeight(40)
         self.btn_stop.setEnabled(False)
-        self.btn_stop.setStyleSheet("QPushButton { background:#c0392b; color:white; font-weight:bold; "
+        self.btn_stop.setStyleSheet(f"QPushButton {{ background:{SOLID['stop']}; color:white; font-weight:bold; "
                                     "border-radius:4px; padding:0 18px }"
-                                    "QPushButton:disabled { background:#95a5a6 }")
+                                    f"QPushButton:disabled {{ background:{C.muted} }}")
         self.btn_start.clicked.connect(self.start_requested)
         self.btn_stop.clicked.connect(self.stop_requested)
         self.progress = QProgressBar()
@@ -184,8 +185,8 @@ class MeasurementTab(QWidget):
         # ---------------- live time data: two channels (B on its own right axis)
         self.sel_a = QComboBox()
         self.sel_b = QComboBox()
-        self.sel_a.setStyleSheet(f"QComboBox {{ color: {COLOR_A} }}")
-        self.sel_b.setStyleSheet(f"QComboBox {{ color: {COLOR_B} }}")
+        self.sel_a.setStyleSheet(f"QComboBox {{ color: {C.A} }}")
+        self.sel_b.setStyleSheet(f"QComboBox {{ color: {C.B} }}")
         self.n_recent = QSpinBox()
         self.n_recent.setRange(1, 100)
         self.n_recent.setSuffix(" blocks")
@@ -229,7 +230,7 @@ class MeasurementTab(QWidget):
         self.est_cb = {k: QCheckBox(k) for k in ("H1", "H2", "Hv")}
         for k, cb in self.est_cb.items():
             cb.setChecked(True)
-            cb.setStyleSheet(f"QCheckBox {{ color: {EST_COLORS[k]}; font-weight: bold }}")
+            cb.setStyleSheet(f"QCheckBox {{ color: {C.est[k]}; font-weight: bold }}")
             cb.toggled.connect(self._redraw_frf)
         self.navg = QLabel("")
         self.frf_sel.currentIndexChanged.connect(self._redraw_frf)
@@ -354,7 +355,7 @@ class MeasurementTab(QWidget):
         stepped, harmonic, pq = suite == SUITES[1], suite == SUITES[2], suite == SUITES[3]
         name = ("Stepped sine" if stepped else "Harmonic" if harmonic else "Phase<br>quadrature" if pq else "Random")
         self.suite_badge.setText(f"<b>{name}</b><br><span style='font-size:small'>suite (Output Setup)</span>")
-        col = "#8e44ad" if stepped else ("#16a085" if harmonic else "#d35400" if pq else "#2b7bb9")
+        col = C.purple if stepped else (C.teal if harmonic else C.orange if pq else C.blue)
         self.suite_badge.setStyleSheet(f"QLabel {{ border: 2px solid {col}; border-radius: 4px; padding: 3px 8px; }}")
         self.save_conv.setText("Converged block of every frequency" if stepped
                                else "Converged block of each realization")
@@ -547,7 +548,7 @@ class MeasurementTab(QWidget):
         hist = [h for h in self._history if self._signal_of(h, a[0]) is not None][-want:]
         self.hist_title.setText(
             f"<b>Recent blocks</b> — {len(hist)} of {want} (dwell {self._dwell}); "
-            "<span style='color:#1e8449'>green</span> = "
+            f"<span style='color:{C.ok}'>green</span> = "
             + ("dwell (analysed) block" if getattr(self, "_stepped", False) else
                "converged (recorded) block" if getattr(self, "_pq", False) else
                "converged test block" if getattr(self, "_harmonic", False) else "converged block used for the FRF"))

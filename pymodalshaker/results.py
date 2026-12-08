@@ -18,6 +18,7 @@ from typing import Dict, List
 import numpy as np
 
 from .config import DIRECTION_CODE
+from .gui.colors import C
 
 FUNCS = ("H1", "H2", "Hv", "Coherence")
 _DIR_NAME = {v: k for k, v in DIRECTION_CODE.items()}
@@ -176,7 +177,7 @@ class Run:
 
     def summary_html(self) -> str:
         o = self.output()
-        ok = lambda b: "<span style='color:#1e8449'>✓</span>" if b else "<span style='color:#c0392b'>✗</span>"
+        ok = lambda b: f"<span style='color:{C.ok}'>✓</span>" if b else f"<span style='color:{C.red}'>✗</span>"
         parts = [f"<b>{self.name}</b>"]
         ok_ = ok
         if self.pq:

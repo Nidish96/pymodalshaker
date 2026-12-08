@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFile
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..config import CUSTOM_KINDS
+from .colors import C
 
 PRESETS = {
     "Flat": [[5, 1], [500, 1]],
@@ -77,8 +78,8 @@ class CustomSpectrumEditor(QWidget):
         self.plot.setLabel("bottom", "Frequency", "Hz")
         self.plot.setLabel("left", "Relative amplitude")
         self.plot.getAxis("bottom").enableAutoSIPrefix(False)
-        self.lines = self.plot.plot(pen=pg.mkPen("#2b7bb9", width=1.5), name="FFT lines")
-        self.pts_item = self.plot.plot(pen=None, symbol="o", symbolSize=7, symbolBrush="#d35400",
+        self.lines = self.plot.plot(pen=pg.mkPen(C.blue, width=1.5), name="FFT lines")
+        self.pts_item = self.plot.plot(pen=None, symbol="o", symbolSize=7, symbolBrush=C.orange,
                                      symbolPen=None, name="table points")
         self.msg = QLabel()
         self.msg.setWordWrap(True)
@@ -216,7 +217,7 @@ class CustomSpectrumEditor(QWidget):
         bad = self.bad_rows()
         msgs = list(problems) + ([f"{bad} row(s) are not numbers and are ignored."] if bad else [])
         nz = int(np.count_nonzero(amp_lines))
-        self.msg.setText("<span style='color:#c0392b'>" + "<br>".join(msgs) + "</span>" if msgs else
-                         f"<span style='color:#1e8449'>✓ {nz} FFT lines excited</span> "
+        self.msg.setText(f"<span style='color:{C.red}'>" + "<br>".join(msgs) + "</span>" if msgs else
+                         f"<span style='color:{C.ok}'>✓ {nz} FFT lines excited</span> "
                          "<span style='color:gray'>(blue: line amplitudes, orange: table points; "
                          "scaled to peak 1 — the RMS sets the level)</span>")

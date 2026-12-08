@@ -15,8 +15,8 @@ from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (QAbstractItemView, QGridLayout, QHeaderView, QLabel, QSplitter, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
+from .colors import C
 
-from .plots import COLOR_A, COLOR_B
 
 COLS = ["Order", "Target", "Response", "Error %", "Drive (V)"]
 OK_TINT, BAD_TINT, FLAG_TINT = (46, 204, 113, 75), (231, 76, 60, 85), (243, 156, 18, 95)
@@ -56,10 +56,10 @@ class HarmonicControlPanel(QWidget):
         self.plot.getAxis("left").setTicks([[(float(e), f"{10.0 ** e:g}") for e in range(-3, 5)],
                                             [(float(np.log10(m * 10.0 ** e)), "") for e in range(-3, 4)
                                              for m in (2, 5)]])
-        self.c_it = self.plot.plot(pen=pg.mkPen(COLOR_A, width=1.5), symbol="o", symbolBrush=COLOR_A, symbolSize=7)
-        self.c_test = self.plot.plot(pen=pg.mkPen(COLOR_B, width=1), symbol="s", symbolBrush=COLOR_B, symbolSize=4)
-        self.c_over = self.plot.plot(pen=None, symbol="x", symbolSize=12, symbolPen=pg.mkPen("#c0392b", width=2))
-        self.tol_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#1e8449", width=1.5, style=Qt.DashLine))
+        self.c_it = self.plot.plot(pen=pg.mkPen(C.A, width=1.5), symbol="o", symbolBrush=C.A, symbolSize=7)
+        self.c_test = self.plot.plot(pen=pg.mkPen(C.B, width=1), symbol="s", symbolBrush=C.B, symbolSize=4)
+        self.c_over = self.plot.plot(pen=None, symbol="x", symbolSize=12, symbolPen=pg.mkPen(C.red, width=2))
+        self.tol_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen(C.ok, width=1.5, style=Qt.DashLine))
         self.plot.addItem(self.tol_line)
         self.note = QLabel()
         self.note.setWordWrap(True)
@@ -142,7 +142,7 @@ class HarmonicControlPanel(QWidget):
             self._plot()
         elif t == "hwait":
             self.status["phase"].setText("FAILED — waiting for your decision")
-            self.note.setText(f"<span style='color:#c0392b'><b>Control failed:</b> {ev['reason']}</span>")
+            self.note.setText(f"<span style='color:{C.red}'><b>Control failed:</b> {ev['reason']}</span>")
         elif t == "hdone":
             self.state = ev.get("status", self.state)
             self.status["phase"].setText(f"done ({self.state})")

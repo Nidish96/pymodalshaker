@@ -28,7 +28,8 @@ from .pq_run_view import PQRunView
 from .strobed_view import StrobedView
 from .harmonic_sweep import HarmonicSweepView
 from .harmonics_view import HarmonicsView
-from .plots import COLOR_A, COLOR_B, EST_COLORS, DualAxisPlot, FRFStack, export_dialog
+from .plots import DualAxisPlot, FRFStack, export_dialog
+from .colors import C, SOLID
 
 NONE_ITEM = "(none)"
 SRC_COMPUTED = "Recomputed from TDMS"
@@ -71,7 +72,7 @@ class ViewerTab(QWidget):
         self.est_cb = {k: QCheckBox(k) for k in ("H1", "H2", "Hv")}
         for k, cb in self.est_cb.items():
             cb.setChecked(True)
-            cb.setStyleSheet(f"QCheckBox {{ color: {EST_COLORS[k]}; font-weight: bold }}")
+            cb.setStyleSheet(f"QCheckBox {{ color: {C.est[k]}; font-weight: bold }}")
             cb.toggled.connect(self._draw_frf)
         self.frf_info = QLabel()
         self.frf_src = QComboBox()
@@ -115,8 +116,8 @@ class ViewerTab(QWidget):
         self.src_sel.addItems(["Converged block", "All dwell blocks"])
         self.src_sel.setToolTip("All dwell blocks needs 'Every realization → its own TDMS file' to have been saved")
         self.ch_a, self.ch_b = QComboBox(), QComboBox()
-        self.ch_a.setStyleSheet(f"QComboBox {{ color: {COLOR_A} }}")
-        self.ch_b.setStyleSheet(f"QComboBox {{ color: {COLOR_B} }}")
+        self.ch_a.setStyleSheet(f"QComboBox {{ color: {C.A} }}")
+        self.ch_b.setStyleSheet(f"QComboBox {{ color: {C.B} }}")
         self.spec_sel = QComboBox()
         self.spec_sel.setToolTip("Which block the spectrum is computed from")
         self.spec_log = QCheckBox("log")
@@ -267,7 +268,7 @@ class ViewerTab(QWidget):
         self.run_sel.blockSignals(False)
         if not runs:
             self.run = None
-            self.summary.setText("<span style='color:#c0392b'>No saved runs (UFF / TDMS files) found in this folder.</span>")
+            self.summary.setText(f"<span style='color:{C.red}'>No saved runs (UFF / TDMS files) found in this folder.</span>")
             self.frf_sel.clear()
             self.real_sel.clear()
             self.frf_plot.clear()
@@ -279,13 +280,9 @@ class ViewerTab(QWidget):
         if not path:
             return
         self.run = run = scan_run(path)
-        badge = ("<span style='background:#d35400; color:white; padding:2px 6px'><b>PHASE QUADRATURE</b></span>"
-                 if run.pq else
-                 "<span style='background:#16a085; color:white; padding:2px 6px'><b>HARMONIC</b></span>"
-                 if run.harmonic else
-                 "<span style='background:#8e44ad; color:white; padding:2px 6px'><b>STEPPED SINE</b></span>"
-                 if run.stepped else
-                 "<span style='background:#2b7bb9; color:white; padding:2px 6px'><b>RANDOM EXCITATION</b></span>")
+        kind, title = (("pq", "PHASE QUADRATURE") if run.pq else ("harmonic", "HARMONIC") if run.harmonic
+                       else ("stepped", "STEPPED SINE") if run.stepped else ("random", "RANDOM EXCITATION"))
+        badge = f"<span style='background:{SOLID[kind]}; color:white; padding:2px 6px'><b>{title}</b></span>"
         self.summary.setText(f"Suite (detected): {badge}<br>" + run.summary_html())
         # harmonic runs hold time data only: their own page, no FRF / realization / channel pages
         was_hrun = self.sub.currentIndex() in (self.HRUN_TAB, self.PQ_TAB)
@@ -299,7 +296,7 @@ class ViewerTab(QWidget):
             try:
                 self.pqrun.set_run(run)
             except Exception as e:
-                self.pqrun.results.info.setText(f"<span style='color:#c0392b'>Could not read this run: "
+                self.pqrun.results.info.setText(f"<span style='color:{C.red}'>Could not read this run: "
                                                 f"{type(e).__name__}: {e}</span>")
             return
         if run.harmonic:
@@ -308,7 +305,7 @@ class ViewerTab(QWidget):
                 n_h = int((run.setup or {}).get("harmonic", {}).get("n_harmonics", 5))
                 self.hrun.set_run(run, n_h)
             except Exception as e:
-                self.hrun.t_title.setText(f"<span style='color:#c0392b'>Could not read the time data: "
+                self.hrun.t_title.setText(f"<span style='color:{C.red}'>Could not read the time data: "
                                           f"{type(e).__name__}: {e}</span>")
             return
         if was_hrun or not self.sub.isTabVisible(self.sub.currentIndex()):
@@ -332,7 +329,7 @@ class ViewerTab(QWidget):
             try:
                 self.computed = recompute_frf(run, self.rows)
             except Exception as e:
-                self.ch_status.setText(f"<span style='color:#c0392b'>{e}</span>")
+                self.ch_status.setText(f"<span style='color:{C.red}'>{e}</span>")
         else:
             self.ch_mode.setText("<b>Relabelling only</b> — this run has no converged-block TDMS file, so the "
                                  "reference cannot be changed. Names, nodes and directions of the stored FRFs "
@@ -380,11 +377,11 @@ class ViewerTab(QWidget):
         try:
             spec = amplitude_spectra(run)
         except Exception as e:
-            self.sweep.clear(f"<span style='color:#c0392b'>Could not read harmonics from "
+            self.sweep.clear(f"<span style='color:{C.red}'>Could not read harmonics from "
                              f"{os.path.basename(run.converged)}: {type(e).__name__}: {e}</span>")
             return
         if not spec:
-            self.sweep.clear("<span style='color:#c0392b'>This run has neither stepped-sine time data nor a "
+            self.sweep.clear(f"<span style='color:{C.red}'>This run has neither stepped-sine time data nor a "
                              "harmonics file. Harmonics need 'Dwell blocks' or 'Converged block of every "
                              "frequency → TDMS', or 'Harmonics → CSV (complex) + UFF' to have been saved.</span>")
             return
@@ -408,7 +405,7 @@ class ViewerTab(QWidget):
             self.sweep.source_note = f"  Source: {src}."
             self.sweep._redraw()
         except Exception as e:
-            self.sweep.clear(f"<span style='color:#c0392b'>Could not show harmonics: {type(e).__name__}: {e}</span>")
+            self.sweep.clear(f"<span style='color:{C.red}'>Could not show harmonics: {type(e).__name__}: {e}</span>")
 
     def _spectrum_mode(self) -> bool:
         return self.qty.currentIndex() == 1
@@ -567,8 +564,8 @@ class ViewerTab(QWidget):
                                  f"· fs = {fs:g} Hz · block = {n} samples")
         else:
             self.t_title.setText(f"<b>Realization {r}</b> — {'all ' + str(nb) + ' dwell blocks' if nb > 1 else 'converged block'}"
-                                 f" · fs = {fs:g} Hz · block = {n} samples; <span style='color:#1e8449'>green</span> = "
-                                 "converged block" + (", <span style='color:#2980b9'>blue</span> = spectrum block"
+                                 f" · fs = {fs:g} Hz · block = {n} samples; <span style='color:{C.ok}'>green</span> = "
+                                 "converged block" + (f", <span style='color:{C.link}'>blue</span> = spectrum block"
                                                       if sel != d["converged_index"] else ""))
         # lower panel: harmonics (stepped sine) or spectrum of the chosen block
         seg = slice(sel * n, (sel + 1) * n)
@@ -702,9 +699,9 @@ class ViewerTab(QWidget):
                 r.update({k: new[k] for k in ("use", "reference", "name", "node", "direction")})
             self._fill_frf_list()
             self._fill_sweep()
-            self.ch_status.setText(f"<span style='color:#1e8449'>{msg}</span>")
+            self.ch_status.setText(f"<span style='color:{C.ok}'>{msg}</span>")
         except Exception as e:
-            self.ch_status.setText(f"<span style='color:#c0392b'>{e}</span>")
+            self.ch_status.setText(f"<span style='color:{C.red}'>{e}</span>")
 
     def _revert_rows(self):
         if self.run is not None:
@@ -717,7 +714,7 @@ class ViewerTab(QWidget):
         try:
             rows = self._rows_from_table()
         except Exception as e:
-            self.ch_status.setText(f"<span style='color:#c0392b'>{e}</span>")
+            self.ch_status.setText(f"<span style='color:{C.red}'>{e}</span>")
             return
         parent = os.path.dirname(os.path.normpath(self.run.folder))
         dest = QFileDialog.getExistingDirectory(self, "Save re-processed run into folder", parent)
@@ -730,7 +727,7 @@ class ViewerTab(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Save re-processed copy", f"{type(e).__name__}: {e}")
             return
-        self.ch_status.setText("<span style='color:#1e8449'>Saved to " + out + "</span><br>" + "<br>".join(log))
+        self.ch_status.setText(f"<span style='color:{C.ok}'>Saved to " + out + "</span><br>" + "<br>".join(log))
         # show the new run
         self.folder.setText(dest)
         self.rescan()

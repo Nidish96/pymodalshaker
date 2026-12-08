@@ -14,8 +14,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel, QPushButton,
                                QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .plots import COLOR_A, COLOR_B, DualAxisPlot, export_dialog
+from .plots import DualAxisPlot, export_dialog
 from .strobed_view import StrobedView, fourier_fit
+from .colors import C
 
 NONE_ITEM = "(none)"
 
@@ -29,8 +30,8 @@ class HarmonicRunView(QWidget):
         self.block_sel.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.block_sel.setMinimumContentsLength(34)
         self.ch_a, self.ch_b = QComboBox(), QComboBox()
-        self.ch_a.setStyleSheet(f"QComboBox {{ color: {COLOR_A} }}")
-        self.ch_b.setStyleSheet(f"QComboBox {{ color: {COLOR_B} }}")
+        self.ch_a.setStyleSheet(f"QComboBox {{ color: {C.A} }}")
+        self.ch_b.setStyleSheet(f"QComboBox {{ color: {C.B} }}")
         exp = QPushButton("📷 Export image…")
         top = QHBoxLayout()
         top.addWidget(QLabel("Block"))
@@ -112,7 +113,7 @@ class HarmonicRunView(QWidget):
         self.block_sel.setCurrentIndex(first_test if first_test is not None else 0)
         self.block_sel.blockSignals(False)
         if not self.blocks:
-            self.t_title.setText("<span style='color:#c0392b'>This harmonic run has no saved time data "
+            self.t_title.setText(f"<span style='color:{C.red}'>This harmonic run has no saved time data "
                                  "(it was run with 'Time data → TDMS' off).</span>")
             self.strobe.clear("No saved blocks.")
             self.table.setRowCount(0)

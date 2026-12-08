@@ -16,7 +16,8 @@ from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (QAbstractItemView, QGridLayout, QHeaderView, QLabel, QSplitter,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .plots import COLOR_A, COLOR_B, DualAxisPlot
+from .plots import DualAxisPlot
+from .colors import C
 
 STEP_COLS = ["Step", "f (Hz)", "Status", "Iter.", "Drive (V pk)", "Achieved", "Error %", "THD target %",
              "THD ref %", "η min", "Overload", "Reason"]
@@ -43,28 +44,28 @@ class ControllerPanel(QWidget):
         self.it_plot.setTitle("Current frequency: control iterations")
         self.it_plot.setLabel("bottom", "Iteration")
         self.it_plot.curve_a.setSymbol("o")
-        self.it_plot.curve_a.setSymbolBrush(COLOR_A)
+        self.it_plot.curve_a.setSymbolBrush(C.A)
         self.it_plot.curve_a.setSymbolSize(7)
         self.it_plot.curve_b.setSymbol("s")
-        self.it_plot.curve_b.setSymbolBrush(COLOR_B)
+        self.it_plot.curve_b.setSymbolBrush(C.B)
         self.it_plot.curve_b.setSymbolSize(6)
-        self.target_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#1e8449", width=1.5))
+        self.target_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen(C.ok, width=1.5))
         self.tol_band = pg.LinearRegionItem(orientation="horizontal", movable=False,
                                             brush=pg.mkBrush(46, 204, 113, 40), pen=pg.mkPen(None))
         self.it_plot.addItem(self.tol_band)
         self.it_plot.addItem(self.target_line)
-        self.over_pts = self.it_plot.plot(pen=None, symbol="x", symbolSize=12, symbolPen=pg.mkPen("#c0392b", width=2))
+        self.over_pts = self.it_plot.plot(pen=None, symbol="x", symbolSize=12, symbolPen=pg.mkPen(C.red, width=2))
 
         self.sweep = DualAxisPlot()
         self.sweep.setTitle("Sweep: drive (blue), final error % (orange); ○ flagged, ✕ skipped/failed")
         self.sweep.setLabel("bottom", "Frequency", "Hz")
-        for c, sym, col in ((self.sweep.curve_a, "o", COLOR_A), (self.sweep.curve_b, "t", COLOR_B)):
+        for c, sym, col in ((self.sweep.curve_a, "o", C.A), (self.sweep.curve_b, "t", C.B)):
             c.setSymbol(sym)
             c.setSymbolBrush(col)
             c.setSymbolSize(7)
-        self.bad_pts = self.sweep.plot(pen=None, symbol="x", symbolSize=12, symbolPen=pg.mkPen("#c0392b", width=2))
+        self.bad_pts = self.sweep.plot(pen=None, symbol="x", symbolSize=12, symbolPen=pg.mkPen(C.red, width=2))
         self.flag_pts = self.sweep.plot(pen=None, symbol="o", symbolSize=13, symbolBrush=None,
-                                        symbolPen=pg.mkPen("#e67e22", width=2))
+                                        symbolPen=pg.mkPen(C.amber, width=2))
 
         self.table = QTableWidget(0, len(STEP_COLS))
         self.table.setHorizontalHeaderLabels(STEP_COLS)
@@ -135,11 +136,11 @@ class ControllerPanel(QWidget):
             self.status["y"].setText(f"{ev['y']:.4g} / {ev['target']:.4g} {self.target_label}")
             self.status["err"].setText(f"{ev['err_pct']:+.2f} %")
             self.status["err"].setStyleSheet("font-weight: bold; font-size: 11pt; color: "
-                                             + ("#1e8449" if ok else "#c0392b"))
+                                             + (C.ok if ok else C.red))
             self._draw_iterations()
         elif t == "wait":
             self.status["phase"].setText("FAILED — waiting for decision")
-            self.status["phase"].setStyleSheet("font-weight: bold; font-size: 11pt; color: #c0392b")
+            self.status["phase"].setStyleSheet(f"font-weight: bold; font-size: 11pt; color: {C.red}")
         elif t == "step":
             self.status["phase"].setStyleSheet("font-weight: bold; font-size: 11pt")
             self.steps.append(ev)

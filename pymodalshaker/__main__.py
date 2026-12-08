@@ -44,7 +44,7 @@ def main() -> int:
     if icon is not None:
         app.setWindowIcon(icon)
     app.setStyle("Fusion")
-    pg.setConfigOptions(antialias=True, background="w", foreground="k")
+    pg.setConfigOptions(antialias=True)    # plot colours are set by the theme (gui/theme.py)
     w = MainWindow()
     w.show()
     return app.exec()

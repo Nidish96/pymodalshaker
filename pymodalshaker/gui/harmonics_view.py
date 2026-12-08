@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QSplitter, QVBoxLayout, QWidget
 
 from ..harmonics import decompose, decompose_ls
-from .plots import COLOR_A, COLOR_B
+from .colors import C
 
 FLOOR = -120.0
 
@@ -35,8 +35,8 @@ class HarmonicsView(QWidget):
         self.bars.setLabel("left", "Level", "dBc")
         self.bars.getAxis("left").enableAutoSIPrefix(False)
         self.bars.addLegend(offset=(-10, 10))
-        self.bar_a = pg.BarGraphItem(x=[], height=[], width=0.35, brush=COLOR_A, name="A")
-        self.bar_b = pg.BarGraphItem(x=[], height=[], width=0.35, brush=COLOR_B, name="B")
+        self.bar_a = pg.BarGraphItem(x=[], height=[], width=0.35, brush=C.A, name="A")
+        self.bar_b = pg.BarGraphItem(x=[], height=[], width=0.35, brush=C.B, name="B")
         self.bars.addItem(self.bar_a)
         self.bars.addItem(self.bar_b)
 
@@ -46,11 +46,11 @@ class HarmonicsView(QWidget):
         self.cycle.getAxis("bottom").enableAutoSIPrefix(False)
         self.cycle.getAxis("left").enableAutoSIPrefix(False)
         self.cycle.addLegend(offset=(-10, 10))
-        self.c_meas = self.cycle.plot(pen=None, symbol="o", symbolSize=5, symbolBrush="#7f8c8d",
+        self.c_meas = self.cycle.plot(pen=None, symbol="o", symbolSize=5, symbolBrush=C.gray,
                                       symbolPen=None, name="measured samples")
-        self.c_sum = self.cycle.plot(pen=pg.mkPen(COLOR_A, width=2), name="DC + harmonics 1…H")
-        self.c_fund = self.cycle.plot(pen=pg.mkPen("#27ae60", width=1.5, style=Qt.DashLine), name="fundamental")
-        self.c_harm = self.cycle.plot(pen=pg.mkPen("#c0392b", width=1.5), name="harmonics 2…H")
+        self.c_sum = self.cycle.plot(pen=pg.mkPen(C.A, width=2), name="DC + harmonics 1…H")
+        self.c_fund = self.cycle.plot(pen=pg.mkPen(C.green, width=1.5, style=Qt.DashLine), name="fundamental")
+        self.c_harm = self.cycle.plot(pen=pg.mkPen(C.red, width=1.5), name="harmonics 2…H")
 
         self.split = QSplitter(Qt.Vertical)
         self.split.addWidget(self.bars)
@@ -128,9 +128,9 @@ class HarmonicsView(QWidget):
             return (f"<span style='color:{col}'><b>{nm}</b></span>: fundamental {h.amp[0]:.4g} {unit} "
                     f"(phase {np.degrees(h.phase[0]):.1f}°), THD {h.thd * 100:.3g} %, DC {h.dc:.3g}, "
                     f"non-harmonic residual {h.residual_rms:.3g} RMS; {top} dBc")
-        txt = line(ha, a[0], a[1], COLOR_A)
+        txt = line(ha, a[0], a[1], C.A)
         if hb is not None:
-            txt += "<br>" + line(hb, b[0], b[1], COLOR_B)
+            txt += "<br>" + line(hb, b[0], b[1], C.B)
         if ha.orders.size < self.n_harm:
             txt += (f"<br><span style='color:gray'>Orders {ha.orders.size + 1}…{self.n_harm} are above Nyquist "
                     f"({fs / 2:g} Hz) at f₀ = {ha.f0:g} Hz and are not shown.</span>")

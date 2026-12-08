@@ -19,9 +19,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QHBoxLayout, Q
 from ..frf import harmonic_frf
 from ..results import amplitude_spectra, detect_suite, find_runs, frf_table, scan_run
 from .plots import export_dialog
+from .colors import C
 
-PALETTE = ["#2b7bb9", "#d35400", "#27ae60", "#8e44ad", "#c0392b", "#16a085", "#7f8c8d", "#f39c12",
-           "#2c3e50", "#e84393"]
 
 
 class CompareTab(QWidget):
@@ -203,7 +202,7 @@ class CompareTab(QWidget):
             if d is None:
                 skipped.append(f"{label} (no '{name}')")
                 continue
-            color = PALETTE[i % len(PALETTE)]
+            color = C.series[i % len(C.series)]
             sym = "o" if run.stepped else ("s" if getattr(run, "pq", False) else None)
             kw = dict(pen=pg.mkPen(color, width=1.5, style=Qt.DashLine if getattr(run, "pq", False) else Qt.SolidLine),
                       symbol=sym, symbolSize=8 if getattr(run, "pq", False) else 5, symbolBrush=color, symbolPen=None)
