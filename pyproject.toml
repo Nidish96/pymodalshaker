@@ -43,3 +43,6 @@ version = { attr = "pymodalshaker.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["pymodalshaker*"]
+
+[tool.setuptools.package-data]
+pymodalshaker = ["resources/*"]

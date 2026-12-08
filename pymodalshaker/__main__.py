@@ -7,7 +7,10 @@
 import os
 import sys
 
+from pathlib import Path
+
 import pyqtgraph as pg
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from .gui.main_window import MainWindow
@@ -22,10 +25,24 @@ def _quiet_qt_noise() -> None:
         os.environ["QT_LOGGING_RULES"] = (rules + ";" if rules else "") + "qt.qpa.wayland.textinput=false"
 
 
+def _app_icon() -> QIcon | None:
+    """Window/taskbar icon: pymodalshaker/resources/icon.png (or .ico) if you put one there (see
+    README, 'Building an executable'). Without it, Qt's default icon is used."""
+    for name in ("icon.png", "icon.ico"):
+        path = Path(__file__).resolve().parent / "resources" / name
+        if path.is_file():
+            return QIcon(str(path))
+    return None
+
+
 def main() -> int:
     _quiet_qt_noise()                      # must run before the QApplication is created
     app = QApplication(sys.argv)
     app.setApplicationName("pymodalshaker")
+    app.setDesktopFileName("pymodalshaker")    # lets Linux desktops match pymodalshaker.desktop
+    icon = _app_icon()
+    if icon is not None:
+        app.setWindowIcon(icon)
     app.setStyle("Fusion")
     pg.setConfigOptions(antialias=True, background="w", foreground="k")
     w = MainWindow()
