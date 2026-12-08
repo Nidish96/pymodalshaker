@@ -10,6 +10,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QSpinBox)
 
 from ..config import (PQ_CONTROL_MODES, PQ_FAIL_ACTIONS, PQ_LEVEL_MODES, PQ_ORDERS, PQ_PHASE_PRESETS, PQConfig)
+from .colors import C
 
 
 def _d(lo, hi, dec, suffix="", step=None):
@@ -231,9 +232,9 @@ class PQSetup(QGroupBox):
         self.form.setRowVisible(self.freq_tol, not quad)
         ref = self._ref_name
         self.ref_label.setText(f"<b>{ref}</b>  (Channel Setup)" if ref else
-                               ("<span style='color:#c0392b'><b>none</b> — tick Reference on Channel Setup</span>"
+                               (f"<span style='color:{C.red}'><b>none</b> — tick Reference on Channel Setup</span>"
                                 if quad else "<i>none</i> — |response| per drive volt is maximised"))
         lv = self.get_config().levels()
         self.lv_info.setText(f"{lv.size} level(s): " + ", ".join(f"{v:.4g}" for v in lv[:12]) + (" …" if lv.size > 12 else "")
-                             + " V" if lv.size else "<span style='color:#c0392b'>No levels: check min/max and spacing.</span>")
+                             + " V" if lv.size else f"<span style='color:{C.red}'>No levels: check min/max and spacing.</span>")
         self.changed.emit()

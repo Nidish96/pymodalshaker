@@ -14,9 +14,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeade
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..harmonics import ls_harmonics
-from .plots import COLOR_A, COLOR_B, DualAxisPlot
+from .plots import DualAxisPlot
 from .pq_views import LEVEL_COLS, PQResultsView, _fmt, _tint
 from .strobed_view import StrobedView
+from .colors import C
 
 NONE_ITEM = "(none)"
 
@@ -42,8 +43,8 @@ class PQRunView(QWidget):
 
         self.level = QComboBox()
         self.ch_a, self.ch_b = QComboBox(), QComboBox()
-        self.ch_a.setStyleSheet(f"QComboBox {{ color: {COLOR_A} }}")
-        self.ch_b.setStyleSheet(f"QComboBox {{ color: {COLOR_B} }}")
+        self.ch_a.setStyleSheet(f"QComboBox {{ color: {C.A} }}")
+        self.ch_b.setStyleSheet(f"QComboBox {{ color: {C.B} }}")
         top = QHBoxLayout()
         top.addWidget(QLabel("Level"))
         top.addWidget(self.level, 1)

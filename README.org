@@ -202,6 +202,12 @@ instead of a PyInstaller build, put the path printed by =which pymodalshaker= in
 
 /File → Save setup/ stores everything as JSON. The last setup is restored automatically on startup.
 
+*Light and dark mode*: switch with /View → Dark mode/ (=Ctrl+Shift+D=) or the sun/moon button at the
+right end of the status bar. Everything switches at once, plots included, also during a
+measurement, and nothing on screen is lost (data, zoom, selections). The first start follows the
+desktop's colour scheme (Qt ≥ 6.5); after that your choice is remembered. Exported plot images
+look like the screen, so switch to light mode first if you want white-background figures.
+
 * How a run works
 The AI and AO tasks run in *continuous* mode from start to finish. AO regeneration is disabled, and
 one new AO block is queued for every AI block read, so there are no gaps and no missed or repeated
@@ -747,7 +753,8 @@ pymodalshaker/
   harmonics.py     Fourier-series (harmonic) decomposition of stepped-sine blocks
   results.py       reading saved runs back: FRFs, spectra, harmonics, re-processing (Data Viewer)
   export.py        UFF 58 (pyuff) and TDMS (npTDMS) writers
-  gui/             PySide6 tabs, main window, shared plot widgets & image export
+  gui/             PySide6 tabs, main window, shared plot widgets & image export,
+                   light/dark theme (theme.py) and the colours of both themes (colors.py)
 #+end_example
 
 * Changelog

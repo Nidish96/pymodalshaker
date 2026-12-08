@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleS
 
 from ..config import (BRIDGE_TYPES, CUSTOM_TYPE, DIRECTIONS, SENSOR_TYPES, TYPE_DEFAULTS, UNITS_BY_TYPE,
                       ChannelConfig, sensitivity_units)
+from .colors import C as COLORS
 
 COLS = ["On", "Physical channel", "Name", "Node", "Dir", "Sensor type", "Sensitivity",
         "Sens. units", "Units", "Range ±", "IEPE (mA)", "Coupling", "Reference",
@@ -381,5 +382,5 @@ class ChannelTable(QWidget):
             txt += (f"reference: <b>{ref[0].name}</b> (node {ref[0].node}{ref[0].direction}) · "
                     f"{len(en) - 1} response channel(s) → {len(en) - 1} FRFs")
         else:
-            txt += "<span style='color:#c0392b'><b>tick Reference on exactly one enabled channel</b></span>"
+            txt += f"<span style='color:{COLORS.red}'><b>tick Reference on exactly one enabled channel</b></span>"
         self.summary.setText(txt)

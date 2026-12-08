@@ -11,9 +11,10 @@ import time
 import traceback
 from collections import deque
 
-from PySide6.QtCore import QObject, QSettings, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget)
+from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, Signal, Slot
+from PySide6.QtGui import QAction, QKeySequence, QPalette
+from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget,
+                               QToolButton)
 
 from ..backends import discover_devices, make_backend
 from ..config import SUITES, AppConfig, default_config
@@ -22,6 +23,8 @@ from .channel_setup import ChannelTable
 from .measurement import MeasurementTab
 from .output_setup import OutputSetup
 from .viewer import ViewerTab
+from . import theme
+from .colors import C
 
 
 def history_capacity(cfg: AppConfig) -> int:
@@ -137,6 +140,8 @@ class MainWindow(QMainWindow):
         # settings key kept from the pre-release name, so a saved last setup survives the rename
         self.settings = QSettings("ModalShaker", "ModalShakerApp")
         self.current_file = ""
+        # theme first, so every widget and plot is created in its colours (no re-colouring needed)
+        theme.apply(QApplication.instance(), str(self.settings.value("theme", "") or theme.system_theme()))
 
         self.chan = ChannelTable()
         self.out = OutputSetup()
@@ -152,6 +157,14 @@ class MainWindow(QMainWindow):
 
         self.mode_label = QLabel()
         self.statusBar().addPermanentWidget(self.mode_label)
+        self.theme_btn = QToolButton()
+        self.theme_btn.setAutoRaise(True)
+        h = self.fontMetrics().height()          # keep the status bar as tall as before
+        self.theme_btn.setIconSize(QSize(h - 2, h - 2))
+        self.theme_btn.setMaximumHeight(h + 2)
+        self.theme_btn.setFocusPolicy(Qt.NoFocus)
+        self.theme_btn.clicked.connect(self.toggle_theme)
+        self.statusBar().addPermanentWidget(self.theme_btn)
 
         # ---------------- menus
         m = self.menuBar().addMenu("&File")
@@ -166,6 +179,12 @@ class MainWindow(QMainWindow):
         self.act_sim = QAction("&Simulation mode (no hardware)", self, checkable=True)
         self.act_sim.toggled.connect(self._update_mode_label)
         h.addAction(self.act_sim)
+        v = self.menuBar().addMenu("&View")
+        self.act_dark = QAction("&Dark mode", self, checkable=True)
+        self.act_dark.setShortcut("Ctrl+Shift+D")
+        self.act_dark.triggered.connect(self.toggle_theme)
+        v.addAction(self.act_dark)
+        self._sync_theme_controls()
         hm = self.menuBar().addMenu("&Help")
         self._act(hm, "&About pymodalshaker", self._about)
 
@@ -233,11 +252,27 @@ class MainWindow(QMainWindow):
         self._update_mode_label()
         self.statusBar().showMessage(info["message"], 8000)
 
+    # ------------------------------------------------------------------ theme
+    def toggle_theme(self, *_):
+        """Switch between the light and the dark theme (View → Dark mode, Ctrl+Shift+D, or the
+        button in the status bar). Everything is re-coloured in place, also during a measurement."""
+        new = theme.toggle(QApplication.instance())
+        self.settings.setValue("theme", new)
+        self._sync_theme_controls()
+
+    def _sync_theme_controls(self):
+        dark = theme.current() == "dark"
+        self.act_dark.setChecked(dark)
+        # shows the theme a click switches to
+        self.theme_btn.setIcon(theme.icon("light" if dark else "dark",
+                                          QApplication.palette().color(QPalette.WindowText)))
+        self.theme_btn.setToolTip(f"Switch to {'light' if dark else 'dark'} mode (Ctrl+Shift+D)")
+
     def _update_mode_label(self, *_):
         if self.act_sim.isChecked():
-            self.mode_label.setText("<b style='color:#d35400'>SIMULATION MODE</b> — no hardware is used")
+            self.mode_label.setText(f"<b style='color:{C.orange}'>SIMULATION MODE</b> — no hardware is used")
         else:
-            self.mode_label.setText(f"<b style='color:#1e8449'>HARDWARE</b> — {self.hw_message}")
+            self.mode_label.setText(f"<b style='color:{C.ok}'>HARDWARE</b> — {self.hw_message}")
 
     # ------------------------------------------------------------------ config
     def _suite_from_setup(self, suite: str):

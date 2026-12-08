@@ -25,6 +25,7 @@ from ..excitation import block_info, custom_line_amplitudes, generate_block
 from .custom_spectrum import CustomSpectrumEditor
 from .harmonic_setup import HarmonicSetup
 from .pq_setup import PQSetup
+from .colors import C
 
 STEPPED_TRIGGER_LABELS = [
     "Once, at the start of the acquisition",
@@ -364,20 +365,20 @@ class OutputSetup(QWidget):
         self.p_spec.getAxis("bottom").enableAutoSIPrefix(False)
         for p in (self.p_time, self.p_spec):
             p.showGrid(x=True, y=True, alpha=0.3)
-        self.c_time = self.p_time.plot(pen=pg.mkPen("#2b7bb9", width=1))
-        self.lim_hi = pg.InfiniteLine(angle=0, pen=pg.mkPen("#c0392b", style=pg.QtCore.Qt.DashLine))
-        self.lim_lo = pg.InfiniteLine(angle=0, pen=pg.mkPen("#c0392b", style=pg.QtCore.Qt.DashLine))
+        self.c_time = self.p_time.plot(pen=pg.mkPen(C.blue, width=1))
+        self.lim_hi = pg.InfiniteLine(angle=0, pen=pg.mkPen(C.red, style=pg.QtCore.Qt.DashLine))
+        self.lim_lo = pg.InfiniteLine(angle=0, pen=pg.mkPen(C.red, style=pg.QtCore.Qt.DashLine))
         self.p_time.addItem(self.lim_hi)
         self.p_time.addItem(self.lim_lo)
-        self.c_spec = self.p_spec.plot(pen=pg.mkPen("#2b7bb9", width=1))
+        self.c_spec = self.p_spec.plot(pen=pg.mkPen(C.blue, width=1))
         self.p_trig = pg.PlotWidget(title="Trigger pulse (one event)")
         self.p_trig.showGrid(x=True, y=True, alpha=0.3)
         self.p_trig.getAxis("bottom").enableAutoSIPrefix(False)
         self.p_trig.getAxis("left").enableAutoSIPrefix(False)
-        self.c_trig = self.p_trig.plot(pen=pg.mkPen("#8e44ad", width=2), stepMode="center")
+        self.c_trig = self.p_trig.plot(pen=pg.mkPen(C.purple, width=2), stepMode="center")
         self.c_trig_pts = self.p_trig.plot(pen=None, symbol="o", symbolSize=5,
-                                           symbolBrush="#8e44ad", symbolPen=None)
-        self.trig_zero = pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen("#7f8c8d", style=pg.QtCore.Qt.DashLine))
+                                           symbolBrush=C.purple, symbolPen=None)
+        self.trig_zero = pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen(C.gray, style=pg.QtCore.Qt.DashLine))
         self.p_trig.addItem(self.trig_zero)
         self.p_trig.setVisible(False)
 
@@ -647,7 +648,7 @@ class OutputSetup(QWidget):
         self.exc_hint.setText(EXC_TIPS[EXCITATION_TYPES.index(o.excitation)])
         self.changed.emit()
         if o.fs <= 0 or o.block_size < 16 or o.fmax <= o.fmin:
-            self.summary.setText("<span style='color:#c0392b'>Enter a valid rate, block size and band.</span>")
+            self.summary.setText(f"<span style='color:{C.red}'>Enter a valid rate, block size and band.</span>")
             return
         if o.excitation == "Custom spectrum":
             probs = custom_points_problems(o.custom_points, o.fs) if len(o.custom_points) else \
@@ -655,12 +656,12 @@ class OutputSetup(QWidget):
             amp = custom_line_amplitudes(o) if not probs else np.zeros(o.block_size // 2 + 1)
             self.custom.show_preview(np.arange(amp.size) * o.df, amp, probs)
             if probs:
-                self.summary.setText("<span style='color:#c0392b'>" + "<br>".join(probs) + "</span>")
+                self.summary.setText(f"<span style='color:{C.red}'>" + "<br>".join(probs) + "</span>")
                 return
         try:
             x = generate_block(o, np.random.default_rng(self._preview_seed))
         except Exception as e:
-            self.summary.setText(f"<span style='color:#c0392b'>{e}</span>")
+            self.summary.setText(f"<span style='color:{C.red}'>{e}</span>")
             return
         info = block_info(o, x)
         trig_txt = self._trigger_summary(o)
@@ -680,13 +681,13 @@ class OutputSetup(QWidget):
         peak_ok = info.peak <= o.max_voltage
         lines = (f"{info.n_lines} lines, {info.f_lo:g}–{info.f_hi:g} Hz" if info.n_lines
                  else f"broadband 0–{o.fs / 2:g} Hz") + (f" · <i>{info.note}</i>" if info.note else "")
-        nyq = "" if o.fmax <= o.fs / 2 else " <span style='color:#c0392b'>(f_max above Nyquist!)</span>"
+        nyq = "" if o.fmax <= o.fs / 2 else f" <span style='color:{C.red}'>(f_max above Nyquist!)</span>"
         self.summary.setText(
             f"<b>Δf = {o.df:.4g} Hz</b> · block length {o.block_size / o.fs:.4g} s · {lines}{nyq}<br>"
             f"Drive: {info.rms:.3g} V RMS{' (during burst)' if o.excitation == 'Burst random' else ''}, "
             f"peak {info.peak:.3g} V, crest factor {info.crest_factor:.2f} "
-            + ("<span style='color:#1e8449'>✓ within limit</span>" if peak_ok else
-               f"<span style='color:#c0392b'><b>✗ peak exceeds {o.max_voltage:g} V limit</b></span>")
+            + (f"<span style='color:{C.ok}'>✓ within limit</span>" if peak_ok else
+               f"<span style='color:{C.red}'><b>✗ peak exceeds {o.max_voltage:g} V limit</b></span>")
             + f"<br>Averages: {o.realizations} · blocks per average: {o.dwell_blocks} "
               f"(first {o.dwell_blocks - 1} discarded as transient)<br>"
               f"<b>Test duration ≈ {dur:.0f} s</b> ({n_dec} settling + "
@@ -707,15 +708,15 @@ class OutputSetup(QWidget):
         trig_txt = self._trigger_summary(o)
         self._draw_trigger(o)
         if o.fs <= 0 or o.block_size < 16:
-            self.summary.setText("<span style='color:#c0392b'>Enter a valid rate and block size.</span>")
+            self.summary.setText(f"<span style='color:{C.red}'>Enter a valid rate and block size.</span>")
             return
         freqs, lines, merged = stepped_frequencies(st, o)
         nd = max(1, int(math.ceil(st.dwell_time * o.fs / o.block_size)))
         tb = o.block_size / o.fs
         self.ss_dwell_n.setText(f"= {nd} block{'s' if nd > 1 else ''}")
         if freqs.size == 0:
-            self.ss_plan.setText("<span style='color:#c0392b'>No frequencies: check start < stop and the step.</span>")
-            self.summary.setText("<span style='color:#c0392b'>No frequencies planned.</span>")
+            self.ss_plan.setText(f"<span style='color:{C.red}'>No frequencies: check start < stop and the step.</span>")
+            self.summary.setText(f"<span style='color:{C.red}'>No frequencies planned.</span>")
             return
         self.ss_plan.setText(f"{freqs.size} frequencies, {freqs[0]:g}–{freqs[-1]:g} Hz, on FFT lines of "
                              f"Δf = {o.df:.4g} Hz" + (f" ({merged} requested points merged — use a larger block "
@@ -752,9 +753,9 @@ class OutputSetup(QWidget):
         self.summary.setText(
             f"<b>{freqs.size} frequencies</b> {freqs[0]:g}–{freqs[-1]:g} Hz · block {tb:.4g} s · "
             f"settle {st.settle_blocks} + dwell {nd} block(s) per frequency<br>{ctl}"
-            + ("" if amp_ok else f" <span style='color:#c0392b'><b>✗ drive above the {o.max_voltage:g} V limit</b></span>")
+            + ("" if amp_ok else f" <span style='color:{C.red}'><b>✗ drive above the {o.max_voltage:g} V limit</b></span>")
             + f"<br><b>Test duration {dur}</b>" + trig_txt
-            + (f"<br><span style='color:#d35400'>⚠ <b>Harmonics:</b> {nyq}</span>" if (nyq := harmonic_nyquist_note(
+            + (f"<br><span style='color:{C.orange}'>⚠ <b>Harmonics:</b> {nyq}</span>" if (nyq := harmonic_nyquist_note(
                 st.n_harmonics, float(freqs[0]), float(freqs[-1]), o.fs, [float(r) for r in COMMON_RATES])) else ""))
 
     def _rate_stale(self):
@@ -770,7 +771,7 @@ class OutputSetup(QWidget):
                                    "entered. Turn simulation off (Hardware menu) to check the real modules.</span>")
             return
         if res.get("error"):
-            self.rate_info.setText(f"<span style='color:#c0392b'><b>DAQmx refused this setup</b> at "
+            self.rate_info.setText(f"<span style='color:{C.red}'><b>DAQmx refused this setup</b> at "
                                    f"{res['requested']:g} Hz: {res['error']}</span>"
                                    + self._exact_links(res))
             return
@@ -778,11 +779,11 @@ class OutputSetup(QWidget):
         same = abs(ai - req) <= 1e-6 * req
         ao_ok = ao is not None and abs(ao - ai) <= 1e-9 * ai
         txt = (f"<b>Hardware:</b> input <b>{ai:.8g} Hz</b>"
-               + (" <span style='color:#1e8449'>✓ as requested</span>" if same else
-                  f" <span style='color:#d35400'>(requested {req:g} Hz — coerced)</span>")
+               + (f" <span style='color:{C.ok}'>✓ as requested</span>" if same else
+                  f" <span style='color:{C.orange}'>(requested {req:g} Hz — coerced)</span>")
                + f" · output {ao:.8g} Hz "
-               + ("<span style='color:#1e8449'>✓ matches</span>" if ao_ok else
-                  "<span style='color:#c0392b'>✗ differs from the input rate (leakage)</span>"))
+               + (f"<span style='color:{C.ok}'>✓ matches</span>" if ao_ok else
+                  f"<span style='color:{C.red}'>✗ differs from the input rate (leakage)</span>"))
         if not same:
             txt += f" · <a href='{ai:.10g}'>use {ai:.8g} Hz</a>"
         self.rate_info.setText(txt + self._exact_links(res))
@@ -806,7 +807,7 @@ class OutputSetup(QWidget):
         self._draw_trigger(o)
         lv = p.levels()
         if o.fs <= 0 or o.block_size < 16 or lv.size == 0:
-            self.summary.setText("<span style='color:#c0392b'>Enter a valid rate, block size and drive levels.</span>")
+            self.summary.setText(f"<span style='color:{C.red}'>Enter a valid rate, block size and drive levels.</span>")
             return
         tb = o.block_size / o.fs
         t = np.arange(o.block_size) / o.fs
@@ -839,11 +840,11 @@ class OutputSetup(QWidget):
             f"<b>Phase quadrature</b>: {lv.size} drive levels {lv.min():.4g}–{lv.max():.4g} V ({p.order.lower()}), "
             f"start at {p.f_init:g} Hz, search {p.f_min:g}–{p.f_max:g} Hz · block {tb:.4g} s<br>{ctl}; "
             f"≤ {p.max_iterations} iterations per level, steps ≤ {p.max_step:g} Hz; on failure: {p.on_failure.lower()}"
-            + (f" <span style='color:#c0392b'><b>✗ highest level above the {o.max_voltage:g} V limit</b></span>" if over else "")
+            + (f" <span style='color:{C.red}'><b>✗ highest level above the {o.max_voltage:g} V limit</b></span>" if over else "")
             + f"<br>Per level: settle {p.settle_blocks} + 1 measured block per iteration, then {p.dwell_blocks} "
               f"converged block(s) recorded. Frequency resolution is not limited to FFT lines (least-squares sine fit)."
             + f"<br><b>Test duration ≈ {lo * tb / 60:.1f}–{hi * tb / 60:.1f} min</b> (3–8 iterations per level)"
-            + (f"<br><span style='color:#d35400'>⚠ <b>Harmonics:</b> {nyq}</span>" if nyq else "") + trig_txt)
+            + (f"<br><span style='color:{C.orange}'>⚠ <b>Harmonics:</b> {nyq}</span>" if nyq else "") + trig_txt)
 
     def get_harmonic(self) -> HarmonicConfig:
         return self.g_harm.get_config()
@@ -861,7 +862,7 @@ class OutputSetup(QWidget):
         cfg_err = []
         rows = h.rows()
         if not k or not rows:
-            self.summary.setText("<span style='color:#c0392b'>Enter a valid rate, block size, base frequency "
+            self.summary.setText(f"<span style='color:{C.red}'>Enter a valid rate, block size, base frequency "
                                  "and at least one harmonic.</span>")
             return
         orders, vals = h.complex_values()
@@ -906,12 +907,12 @@ class OutputSetup(QWidget):
         else:
             dur = f"≈ {(n_dec + h.settle_blocks + h.test_blocks + 2) * tb:.0f} s"
             ctl = (f"No control: drive peak <b>{pk:.4g} V</b> "
-                   + ("<span style='color:#1e8449'>✓ within limit</span>" if pk <= o.max_voltage else
-                      f"<span style='color:#c0392b'><b>✗ exceeds the {o.max_voltage:g} V limit</b></span>"))
+                   + (f"<span style='color:{C.ok}'>✓ within limit</span>" if pk <= o.max_voltage else
+                      f"<span style='color:{C.red}'><b>✗ exceeds the {o.max_voltage:g} V limit</b></span>"))
         self.summary.setText(
             f"<b>Harmonic</b>: f0 = {f0a:.6g} Hz (line {k}), orders {', '.join(map(str, orders))} · block {tb:.4g} s<br>"
             f"{ctl}<br>Then <b>{h.test_blocks} converged test block(s)</b> ({h.test_blocks * tb:.4g} s), drive off."
-            + (f"<br><span style='color:#c0392b'>{'; '.join(cfg_err)}</span>" if cfg_err else "")
+            + (f"<br><span style='color:{C.red}'>{'; '.join(cfg_err)}</span>" if cfg_err else "")
             + f"<br><b>Test duration {dur}</b>" + trig_txt)
 
     def _set_target_row_visible(self, on: bool):
@@ -968,7 +969,7 @@ class OutputSetup(QWidget):
         t = self.get_trigger()
         kind = output_kind(t.physical)
         self.trg_kind.setText({"AO": "AO", "DO": "DO line", "PFI": "PFI"}.get(
-            kind, "<span style='color:#c0392b'>unknown type</span>"))
+            kind, f"<span style='color:{C.red}'>unknown type</span>"))
         frame = t.frame_sync
         self.trg_level.setEnabled(kind == "AO" and not frame)
         self.trg_width.setEnabled(not frame)
@@ -981,7 +982,7 @@ class OutputSetup(QWidget):
             return (f"<br><b>Frame sync:</b> AI sample clock → {t.physical}: one pulse per sample, "
                     f"{o.fs:g} pulses/s from sample 0 to the end of the run. Camera in external-sync mode "
                     f"⇒ <b>frame f = sample f</b>, no drift."
-                    + ("" if ok else " <span style='color:#c0392b'><b>Choose a PFI terminal.</b></span>"))
+                    + ("" if ok else f" <span style='color:{C.red}'><b>Choose a PFI terminal.</b></span>"))
         if self.suite.currentText() == SUITES[3]:
             what = {0: "once, at sample 0 (start of the acquisition)",
                     1: "at the start of the converged block of every level",

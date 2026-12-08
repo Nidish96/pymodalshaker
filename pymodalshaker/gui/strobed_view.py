@@ -19,7 +19,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QSpinBox, QSplitter, QVBoxLayout, QWidget
 
 from ..harmonics import ls_harmonics
-from .plots import COLOR_A, COLOR_B
+from .colors import C
 
 MAX_POINTS = 40000          # per channel and redraw (decimated above this)
 
@@ -68,7 +68,7 @@ class StrobedView(QWidget):
 
         self.plots, self.pts, self.curves = [], [], []
         self.split = QSplitter(Qt.Vertical)
-        for col in (COLOR_A, COLOR_B):
+        for col in (C.A, C.B):
             p = pg.PlotWidget()
             p.showGrid(x=True, y=True, alpha=0.3)
             p.getAxis("bottom").enableAutoSIPrefix(False)
@@ -76,7 +76,7 @@ class StrobedView(QWidget):
             c = pg.mkColor(col)
             c.setAlpha(110)
             sp = p.plot(pen=None, symbol="o", symbolSize=3, symbolPen=None, symbolBrush=c, name="samples")
-            cv = p.plot(pen=pg.mkPen("#c0392b" if col == COLOR_A else "#16a085", width=2.2), name="Fourier fit")
+            cv = p.plot(pen=pg.mkPen(C.red if col == C.A else C.teal, width=2.2), name="Fourier fit")
             self.plots.append(p)
             self.pts.append(sp)
             self.curves.append(cv)

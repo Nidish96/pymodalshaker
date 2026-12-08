@@ -17,11 +17,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QGridLay
                                QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .controller_panel import STATUS_COLORS
-from .plots import COLOR_A, COLOR_B, DualAxisPlot, export_dialog
+from .plots import DualAxisPlot, export_dialog
+from .colors import C
 
 LEVEL_COLS = ["Level", "Drive (V)", "Status", "Iter.", "f res (Hz)", "Phase (°)", "|H1|", "Reference amp",
               "Response amp", "THD resp %", "Overload", "Reason"]
-UP_COLOR, DOWN_COLOR = "#2b7bb9", "#c0392b"
 
 
 def _fmt(v, f="{:.5g}"):
@@ -51,9 +51,9 @@ class PQControlPanel(QWidget):
         self.it_plot = DualAxisPlot()
         self.it_plot.setLabel("bottom", "Iteration")
         self.it_plot.curve_a.setSymbol("o")
-        self.it_plot.curve_a.setSymbolBrush(COLOR_A)
+        self.it_plot.curve_a.setSymbolBrush(C.A)
         self.it_plot.curve_b.setSymbol("s")
-        self.it_plot.curve_b.setSymbolBrush(COLOR_B)
+        self.it_plot.curve_b.setSymbolBrush(C.B)
         self.tol_band = pg.LinearRegionItem(orientation="horizontal", movable=False,
                                             brush=pg.mkBrush(46, 204, 113, 40), pen=pg.mkPen(None))
         self.it_plot.vb2.addItem(self.tol_band)
@@ -117,12 +117,12 @@ class PQControlPanel(QWidget):
             else:
                 ok = "converged" in ev["note"]
                 self.status["err"].setText(f"{ev['J']:.4g}")
-            self.status["err"].setStyleSheet("font-weight: bold; font-size: 11pt; color: " + ("#1e8449" if ok else "#c0392b"))
+            self.status["err"].setStyleSheet("font-weight: bold; font-size: 11pt; color: " + (C.ok if ok else C.red))
             self.status["phase"].setText(f"iteration {ev['it']}" + (" · OVERLOAD" if ev["overload"] else ""))
             self._draw()
         elif t == "pq_wait":
             self.status["phase"].setText("FAILED — waiting for decision")
-            self.note.setText(self.note.text().split("<br>")[0] + f"<br><span style='color:#c0392b'>{ev['reason']}</span>")
+            self.note.setText(self.note.text().split("<br>")[0] + f"<br><span style='color:{C.red}'>{ev['reason']}</span>")
         elif t == "pq_result":
             self.rows.append(ev)
             self._add_row(ev)
@@ -277,7 +277,7 @@ class PQResultsView(QWidget):
         legs.append(cur)
         for leg in legs:
             up = len(leg) < 2 or leg[-1]["drive_V"] >= leg[0]["drive_V"]
-            col = UP_COLOR if up else DOWN_COLOR
+            col = C.blue if up else C.red
             f = np.array([r["frequency_Hz"] for r in leg])
             y = np.array([r.get(key, np.nan) for r in leg], float)
             ok = np.isfinite(y)
@@ -297,7 +297,7 @@ class PQResultsView(QWidget):
             for r in good:
                 v = r.get(key, np.nan)
                 if np.isfinite(v):
-                    t = pg.TextItem(str(r["level"]), anchor=(0, 1), color="#7f8c8d")
+                    t = pg.TextItem(str(r["level"]), anchor=(0, 1), color=C.gray)
                     yy = np.log10(v) if self.logy.isChecked() and v > 0 else v
                     t.setPos(r["frequency_Hz"], yy)
                     self.p_bb.addItem(t)
