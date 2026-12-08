@@ -55,6 +55,74 @@ mode uses a software shaker (with mild, level-dependent harmonic distortion) and
 saved files, on any PC. Turn it off under /Hardware → Simulation mode/ once the cDAQ is connected
 (/Hardware → Refresh NI devices/, F5).
 
+** Building an executable with an icon
+You can build a stand-alone program with [[https://pyinstaller.org][PyInstaller]], so the PCs in the lab do
+not need Python. Build on the operating system you are building for: a Windows =.exe= has to be
+built on Windows, and a Linux binary on Linux. Every PC that drives hardware still needs the
+NI-DAQmx driver.
+
+*1. Prepare the icon.* Start from a square PNG, at least 256 × 256 px, and save it as
+=pymodalshaker/resources/icon.png= (create the =resources= folder). The app uses this file as its
+window and taskbar icon; without it, Qt's default icon is shown.
+
+*2. Install the build tools* in the clone's virtual environment (see above):
+#+begin_src sh
+pip install -e . pyinstaller pillow
+#+end_src
+
+*** Windows
+Convert the PNG to a multi-size =.ico= (used for the =.exe= file, Explorer and shortcuts), then
+build (in PowerShell or cmd, from the repository folder):
+#+begin_src sh
+python -c "from PIL import Image; Image.open('pymodalshaker/resources/icon.png').save('pymodalshaker/resources/icon.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+pyinstaller --noconfirm --windowed --name pymodalshaker --icon pymodalshaker/resources/icon.ico --paths . --add-data "pymodalshaker/resources;pymodalshaker/resources" --collect-all nidaqmx packaging/launcher.py
+#+end_src
+This creates =dist\pymodalshaker\pymodalshaker.exe= with the icon. Copy the whole
+=dist\pymodalshaker= folder to the lab PC. For a desktop shortcut, right-click the =.exe= →
+/Show more options/ → /Send to → Desktop (create shortcut)/; for a Start-menu entry, put a
+shortcut into =%APPDATA%\Microsoft\Windows\Start Menu\Programs=. If Explorer keeps showing an old
+icon, rename the =.exe= or sign out and back in (Windows caches icons).
+
+*** Linux
+Linux binaries have no built-in icon (PyInstaller ignores =--icon= there); the desktop takes the
+icon from a =.desktop= file. Build (note the =:= instead of =;= in =--add-data=):
+#+begin_src sh
+pyinstaller --noconfirm --windowed --name pymodalshaker --paths . --add-data "pymodalshaker/resources:pymodalshaker/resources" --collect-all nidaqmx packaging/launcher.py
+#+end_src
+This creates =dist/pymodalshaker/pymodalshaker=. Copy the =dist/pymodalshaker= folder wherever
+you want to keep it (here =~/opt/pymodalshaker=), then install the icon and a menu entry for your
+user:
+#+begin_src sh
+mkdir -p ~/opt && cp -r dist/pymodalshaker ~/opt/
+install -Dm644 pymodalshaker/resources/icon.png ~/.local/share/icons/hicolor/256x256/apps/pymodalshaker.png
+mkdir -p ~/.local/share/applications
+cat > ~/.local/share/applications/pymodalshaker.desktop <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=pymodalshaker
+Comment=Shaker modal testing with NI CompactDAQ
+Exec=$HOME/opt/pymodalshaker/pymodalshaker
+Icon=pymodalshaker
+Terminal=false
+Categories=Science;Engineering;
+StartupWMClass=pymodalshaker
+DESKTOP
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+#+end_src
+pymodalshaker then appears in the application menu with its icon, and you can pin it to the dock.
+Keep the file name =pymodalshaker.desktop=: the app reports this name to the desktop, which is how
+GNOME and KDE match the running window to the entry and its icon. To launch a pip-installed copy
+instead of a PyInstaller build, put the path printed by =which pymodalshaker= in =Exec=.
+
+*Notes.*
+- =packaging/launcher.py= is the script PyInstaller starts from, because =pymodalshaker/__main__.py=
+  uses relative imports. =--paths .= lets PyInstaller find the package from an editable install.
+- Add =--onefile= for a single file instead of a folder. It starts more slowly, because it unpacks
+  itself to a temporary folder on every launch.
+- The build prints warnings about optional modules (for example OpenGL for =pyqtgraph.opengl=).
+  The app does not use them, so you can ignore these warnings.
+- To see the app's console output while debugging, build without =--windowed=.
+
 * Workflow
 1. *Channel Setup*: one row per sensor. Set the physical channel, name, *node* and *direction*
    (both are written to the UFF file), sensor type, sensitivity, units, range, IEPE current and coupling.
@@ -659,6 +727,7 @@ app) and the app now mutes that one logging category at start-up. To see it agai
 * Project layout
 #+begin_example
 pyproject.toml     packaging (pip install .), entry point 'pymodalshaker'
+packaging/         launcher.py: entry script for PyInstaller builds
 LICENSE            GNU GPL v3
 docs/              user manual (org + PDF + screenshots)
 pymodalshaker/
