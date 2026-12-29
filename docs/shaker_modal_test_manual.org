@@ -808,8 +808,12 @@ merged, and separate bands are fitted independently.
 No method is best for all data. If two of them agree on a mode, it is most likely real.
 - *PolyMAX (polyreference LSCF)*: clean diagrams and the usual first choice. Its damping tends low when
   the FRFs are noisy.
-- *RFP (rational fraction polynomial)*: a denominator common to all FRFs. Good damping, but the diagram is
-  more scattered, and weakly excited or very close modes can be missed.
+- *RFP (rational fraction polynomial)*: a denominator D common to all FRFs, solved in one step. It is fast,
+  but it minimises the FRF error multiplied by |D(jω)|, which grows with a high power of the frequency.
+  The high frequencies dominate, and low or weakly excited modes can be missed in wide bands.
+- *IRFP (iterative RFP, reweighted)*: RFP repeated up to 10 times, each time divided by the |D(jω)| of the
+  previous pass (Sanathanan-Koerner iteration), so that every frequency counts by its actual FRF error. The
+  better choice for wide bands and noisy data, but slower.
 - *LSCE / PTD (time domain)*: linear prediction of the impulse responses. For clean data and few modes;
   the most sensitive to noise.
 - *ERA (time domain, state space)*: eigensystem realization from the impulse responses. Strong for weakly

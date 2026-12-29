@@ -43,13 +43,16 @@ MIFS = {"CMIF": "Complex MIF: singular values of the FRF matrix. Peaks mark mode
 LOG_MIFS = ("CMIF", "QMIF")
 METHODS = {"PolyMAX (polyreference LSCF)": "plscf",
            "RFP (rational fraction polynomial)": "rfp",
+           "IRFP (iterative RFP, reweighted)": "irfp",
            "LSCE / PTD (time domain)": "ptd",
            "ERA (time domain, state space)": "era",
            "Subspace (frequency domain)": "fds"}
 METHOD_TIPS = {
     "plscf": "Clean diagrams, the usual first choice. Damping tends low when the FRFs are noisy.",
-    "rfp": "One denominator common to all FRFs. Good damping, but more scattered diagrams, and weakly excited or "
-           "very close modes can be missed.",
+    "rfp": "One denominator common to all FRFs, solved in one step. Fast, but it over-weights the high frequencies: "
+           "low and weakly excited modes can be missed in wide bands.",
+    "irfp": "RFP repeated with the weights 1/|D(jω)| of the previous pass (Sanathanan-Koerner), so that all "
+            "frequencies count by their actual FRF error. The better choice for wide bands and noisy data; slower.",
     "ptd": "Linear prediction of the impulse responses. Good for clean data and few modes; the most sensitive to "
            "noise. Needs evenly spaced lines.",
     "era": "State-space model of the impulse responses. Strong for weakly excited and close modes in noise. "
@@ -346,17 +349,12 @@ def _plscf(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
         yield s[keep] + 1j * w0, V[-ni:, keep].T
 
 
-def _rfp(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
-    """Rational fraction polynomials in s = jω with real coefficients and a denominator common to all
-    FRFs, in a basis that is orthonormal on the measured lines (well conditioned at high order).
-    The roots are eigenvalues of the basis' recurrence matrix. Yields (poles, None) per order."""
-    no, ni, nf = H.shape
-    P, extra = int(orders[-1]), 2                              # two extra numerator terms: residuals
-    s = 1j * w / w[-1]
-    Q = np.zeros((nf, P + extra + 1), complex)
-    h = np.zeros((P + extra + 1, P + extra))
-    Q[:, 0] = 1 / np.sqrt(nf)
-    for k in range(P + extra):
+def _forsythe(s: np.ndarray, u: np.ndarray, K: int):
+    """Polynomials of order 0…K in s (imaginary), times the weights u, orthonormal on the lines s (well
+    conditioned at high order). Returns the values (nf, K+1) and the recurrence matrix (K+1, K)."""
+    Q, h = np.zeros((s.size, K + 1), complex), np.zeros((K + 1, K))
+    Q[:, 0] = u / np.linalg.norm(u)
+    for k in range(K):
         v = s * Q[:, k]
         for _ in range(2):                                     # twice: re-orthogonalisation
             c = np.real(Q[:, :k + 1].conj().T @ v)
@@ -364,6 +362,24 @@ def _rfp(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
             h[:k + 1, k] += c
         h[k + 1, k] = np.linalg.norm(v)
         Q[:, k + 1] = v / h[k + 1, k]
+    return Q, h
+
+
+def _roots(h: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """Roots with Im > 0 and Re < 0 of the polynomial with coefficients (c, 1) in the basis of h."""
+    n = c.size
+    C = h[:n, :n].copy()
+    C[:, -1] -= h[n, n - 1] * c
+    p = np.linalg.eigvals(C)
+    return p[(p.imag > 0) & (p.real < 0)]
+
+
+def _rfp(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
+    """Rational fraction polynomials in s = jω with real coefficients and a denominator common to all
+    FRFs, from the linearised error N - D H in one step. Yields (poles, None) per order."""
+    no, ni, nf = H.shape
+    P, extra = int(orders[-1]), 2                              # two extra numerator terms: residuals
+    Q, h = _forsythe(1j * w / w[-1], np.ones(nf), P + extra)
     G = np.zeros((P + 1, P + 1))
     W = np.empty((no * ni, P + extra + 1, P + 1))
     for j, Hj in enumerate(H.reshape(-1, nf)):
@@ -375,11 +391,44 @@ def _rfp(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
         n = int(n)
         _reduced_normal(G, W, done, n + 1 + extra)
         done = n + 1 + extra
-        c = _solve_monic(G, n, 1)[:, 0]
-        C = h[:n, :n].copy()
-        C[:, -1] -= h[n, n - 1] * c
-        p = np.linalg.eigvals(C) * w[-1]
-        yield p[(p.imag > 0) & (p.real < 0)], None
+        yield _roots(h, _solve_monic(G, n, 1)[:, 0]) * w[-1], None
+
+
+def _irfp(H: np.ndarray, w: np.ndarray, orders: np.ndarray, max_iter: int = 10):
+    """Iteratively reweighted RFP (Sanathanan & Koerner, 1963). RFP minimises |N - D H|, which is the
+    error of the FRF times |D|: this grows like ω^order and over-weights the high frequencies (and
+    under-weights the resonances). Here every pass is divided by the |D| of the pass before, so that
+    it converges to the error of the FRF itself, |N/D - H|. Yields (poles, None) per order."""
+    nf, extra = H.shape[-1], 2
+    X, s = H.reshape(-1, nf), 1j * w / w[-1]
+    # FRFs -> their principal components: a model of order n has n + 1 + extra real numerator
+    # coefficients, so it cannot describe more independent curves than that
+    _, sv, V = np.linalg.svd(np.hstack([X.real, X.imag]), full_matrices=False)
+    X = sv[:, None] * (V[:, :nf] + 1j * V[:, nf:])
+    for n in orders:
+        n = int(n)
+        Y, u, old = X[:n + 1 + extra], np.ones(nf), None
+        power = np.sum(np.abs(Y) ** 2, axis=0)
+        for _ in range(max_iter):
+            Q, h = _forsythe(s, u, n + extra)
+            D = Q[:, :n + 1]
+            G = np.real((D.conj().T * power) @ D)
+            Qr = np.vstack([Q.real, Q.imag]).T
+            for y in Y:                                        # eliminate the numerators
+                B = y[:, None] * D
+                R = Qr @ np.vstack([B.real, B.imag])
+                G -= R.T @ R
+            c = _solve_monic(G, n, 1)[:, 0]
+            p = _roots(h, c)
+            d = np.abs(D[:, :n] @ c + D[:, n]) / u             # |D(jω)|
+            u = 1 / np.maximum(d, 1e-8 * d.max())
+            u /= np.sqrt(np.mean(u ** 2))
+            q = p[-p.real < 0.2 * np.abs(p)]                   # converged: judged by the lightly damped poles
+            if old is not None and q.size == old.size and (
+                    not q.size or np.max(np.min(np.abs(q[:, None] - old), axis=1) / np.abs(q)) < 1e-5):
+                break
+            old = q
+        yield p * w[-1], None
 
 
 def _impulse(H: np.ndarray, w: np.ndarray):
@@ -462,7 +511,7 @@ def _fds(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
         yield p[(p.imag > 0) & (p.real < 0)] + 1j * w[0], None
 
 
-_SOLVERS = {"plscf": _plscf, "rfp": _rfp, "ptd": _ptd, "era": _era, "fds": _fds}
+_SOLVERS = {"plscf": _plscf, "rfp": _rfp, "irfp": _irfp, "ptd": _ptd, "era": _era, "fds": _fds}
 
 
 def stabilization(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, band: Tuple[float, float], max_order: int,

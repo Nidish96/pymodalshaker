@@ -757,8 +757,10 @@ The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode sh
    change of the band and the settings.
    - /PolyMAX (polyreference LSCF)/: clean diagrams, the usual first choice; damping tends low when the
      FRFs are noisy.
-   - /RFP (rational fraction polynomial)/: good damping, but more scattered diagrams; can miss weakly
-     excited or very close modes.
+   - /RFP (rational fraction polynomial)/: one step, fast; over-weights the high frequencies, so it can miss
+     low and weakly excited modes in wide bands.
+   - /IRFP (iterative RFP, reweighted)/: RFP repeated with the weights 1/|D(jω)| of the previous pass, which
+     removes that bias; better for wide bands and noisy data, but slower.
    - /LSCE / PTD (time domain)/: for clean data and few modes; the most sensitive to noise.
    - /ERA (time domain, state space)/: strong for weakly excited and close modes in noise.
    - /Subspace (frequency domain)/: similar to ERA, but also for unevenly spaced lines (e.g. logarithmic
@@ -780,7 +782,7 @@ The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode sh
 
 The indicator functions, the LSCF pole solver and the shape fit follow the algorithms of
 [[https://github.com/sandialabs/sdynpy][SDynPy]] (Sandia National Laboratories, GPL v3), rewritten for this app; SDynPy itself is not needed.
-RFP, LSCE/PTD, ERA, the subspace method and the refinement are independent implementations of the published methods.
+RFP, IRFP, LSCE/PTD, ERA, the subspace method and the refinement are independent implementations of the published methods.
 
 * Project layout
 #+begin_example
@@ -808,7 +810,7 @@ pymodalshaker/
 * Changelog
 ** Unreleased
 Modal Fitting tab: indicator functions, stabilization diagram, mode shapes with synthesized FRFs,
-five pole solvers, nonlinear refinement, relabelling of node IDs.
+six pole solvers, nonlinear refinement, relabelling of node IDs.
 
 ** 0.1.0b1 (4 November 2026) --- first beta
 First public release: random, stepped-sine, harmonic and phase-quadrature suites; Data Viewer with
