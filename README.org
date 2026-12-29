@@ -746,6 +746,8 @@ The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode sh
    FRF to several references; you can also drop the file on the tab or paste its path. Choose H1, H2 or Hv, and tick the responses to use.
 2. *Band*: switch between the indicator functions *CMIF*, *QMIF*, *MMIF* and *NMIF*, and drag the two
    vertical lines (or type the limits). Drag elsewhere to pan, use the wheel to zoom.
+   For closely spaced modes, /Shift+drag/ zooms to a range and /Zoom: Mode/ (or a double-click in the
+   table) zooms to the selected mode; only the view changes, not the band. /Zoom: Band/ goes back.
 3. *Fit*: choose the method, the maximum polynomial order and its step, and switch on
    /Stabilization diagram/. It appears on the same plot (right axis: model order) and then follows every
    change of the band and the settings.

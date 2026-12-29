@@ -772,7 +772,9 @@ velocity or displacement, the tab asks you to set /FRF type/.
    responses with the same units is ticked.
 2. Choose the indicator function: *CMIF* and *QMIF* peak at modes, *MMIF* and *NMIF* dip towards 0.
 3. Drag the two vertical lines to the band to fit, or type the limits. Dragging elsewhere pans, the wheel
-   zooms.
+   zooms. For closely spaced modes, *Shift+drag* zooms to a range, and /Zoom: Mode/ (or a double-click in
+   the table) zooms to the selected mode. Only the view changes, never the band or the poles;
+   /Zoom: Band/ goes back.
 4. Choose the fit method, the maximum order and its step, and switch on *Stabilization diagram*. It is
    drawn on the same plot (right axis: model order) and follows every change of band and settings.
 5. Click a pole to pick it; click it again to remove it (or use /Remove/). The synthesized FRFs, the fit

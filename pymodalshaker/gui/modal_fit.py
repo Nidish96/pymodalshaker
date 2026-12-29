@@ -52,6 +52,24 @@ class _PoleJob(QRunnable):
             pass
 
 
+class _RangeZoomBox(pg.ViewBox):
+    """Shift + left drag zooms the x axis to the dragged range; everything else as usual."""
+
+    def mouseDragEvent(self, ev, axis=None):
+        if ev.button() != Qt.LeftButton or not ev.modifiers() & Qt.ShiftModifier or axis is not None:
+            super().mouseDragEvent(ev, axis)
+            return
+        ev.accept()
+        a, b = ev.buttonDownPos(), ev.pos()
+        if not ev.isFinish():
+            self.updateScaleBox(pg.Point(a.x(), 0), pg.Point(b.x(), self.height()))
+            return
+        self.rbScaleBox.hide()
+        x0, x1 = sorted(self.mapToView(pg.Point(p)).x() for p in (a, b))
+        if abs(a.x() - b.x()) > 5:
+            self.setXRange(x0, x1, padding=0)
+
+
 def _same(a: Dict, b: Dict) -> bool:
     return a["method"] == b["method"] and a["order"] == b["order"] and abs(a["f"] - b["f"]) < 1e-9 * b["f"]
 
@@ -215,6 +233,7 @@ class ModalFitTab(QWidget):
         hh.setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.setMinimumHeight(120)
         self.table.itemSelectionChanged.connect(self._mode_selected)
+        self.table.cellDoubleClicked.connect(self._zoom_mode)
         QShortcut(QKeySequence.Delete, self.table, self._remove_selected, context=Qt.WidgetShortcut)
         self.b_del = QPushButton("Remove")
         self.b_del.setToolTip("Remove the selected mode (Delete), or click its pole again")
@@ -253,7 +272,7 @@ class ModalFitTab(QWidget):
 
     def _build_plots(self) -> QWidget:
         # ---------------- MIF + stabilization diagram
-        self.p_mif = pg.PlotWidget()
+        self.p_mif = pg.PlotWidget(viewBox=_RangeZoomBox())
         pi = self.p_mif.getPlotItem()
         pi.setMouseEnabled(x=True, y=False)                 # wheel and drag work along the frequency axis
         pi.vb.setAutoVisible(y=True)
@@ -333,7 +352,13 @@ class ModalFitTab(QWidget):
         self.mif_group.idClicked.connect(self._draw_mif)
         self.info = QLabel()
         self.info.setMinimumWidth(50)
-        b_band, b_full = QPushButton("Zoom to band"), QPushButton("Full range")
+        tip = "\nChanges only the view, never the band or the poles. Shift+drag on the plot zooms to any range."
+        self.b_mode, b_band, b_full = QPushButton("Mode"), QPushButton("Band"), QPushButton("Full")
+        self.b_mode.setToolTip("Zoom to the mode selected in the table (or double-click its row)" + tip)
+        b_band.setToolTip("Show the whole fit band" + tip)
+        b_full.setToolTip("Show the whole frequency range" + tip)
+        self.b_mode.setEnabled(False)
+        self.b_mode.clicked.connect(self._zoom_mode)
         b_band.clicked.connect(self._zoom_band)
         b_full.clicked.connect(self._zoom_full)
         exp = QPushButton("📷 Export image…")
@@ -341,7 +366,7 @@ class ModalFitTab(QWidget):
         h1.addLayout(seg)
         h1.addSpacing(8)
         h1.addWidget(self.info, 1)
-        for b in (b_band, b_full, exp):
+        for b in (QLabel("Zoom"), self.b_mode, b_band, b_full, exp):
             h1.addWidget(b)
 
         self.resp_sel, self.ref_sel = QComboBox(), QComboBox()
@@ -606,6 +631,16 @@ class ModalFitTab(QWidget):
             if b[0] <= q["f"] <= b[1]:
                 q["band"] = b
 
+    def _zoom_mode(self, *_):
+        """The selected mode and its close neighbours: ±10 half-bandwidths (ζ f), at least ±6 lines."""
+        r = self.table.currentRow()
+        if self.data is None or not 0 <= r < len(self.picks):
+            return
+        q, f = self.picks[r], self.data.freqs
+        i = int(np.clip(np.searchsorted(f, q["f"]), 1, f.size - 1))
+        half = max(10 * q["zeta"] * q["f"], 6 * (f[i] - f[i - 1]))
+        self.p_mif.setXRange(q["f"] - half, q["f"] + half, padding=0)
+
     def _zoom_band(self):
         self.p_mif.setXRange(*self.band(), padding=0.06)
 
@@ -814,7 +849,7 @@ class ModalFitTab(QWidget):
         if n:
             t.selectRow(cur)
         t.blockSignals(False)
-        for b in (self.b_del, self.b_clear, self.b_save):
+        for b in (self.b_del, self.b_clear, self.b_save, self.b_mode):
             b.setEnabled(n > 0)
         self.b_save.setEnabled(self.fit is not None)
         note = err or self._twins()
@@ -946,7 +981,7 @@ class ModalFitTab(QWidget):
             else:
                 text = (f"<span style='color:{C.ok}'>○</span> stable &nbsp; <span style='color:{C.amber}'>△</span> "
                         f"frequency stable &nbsp; <span style='color:{C.muted}'>×</span> unstable &nbsp; "
-                        f"<span style='color:{C.red}'>◆</span> picked &nbsp;—&nbsp; click a pole to pick or remove it")
+                        f"<span style='color:{C.red}'>◆</span> picked &nbsp;—&nbsp; Shift+drag: zoom")
             if self.data.note:
                 text += f" &nbsp; <span style='color:{C.orange}'>{self.data.note}</span>"
         self.info.setText(text)
