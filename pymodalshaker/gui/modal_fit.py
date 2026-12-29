@@ -35,7 +35,7 @@ TYPES = {"Auto (from units)": None, "Acceleration": 2, "Velocity": 1, "Displacem
 
 
 class _Signals(QObject):
-    done = Signal(object)             # Poles, or the exception
+    done = Signal(object)             # the result, or the exception
     progress = Signal(float)          # 0…1
 
 
@@ -43,10 +43,13 @@ class _Cancelled(Exception):
     pass
 
 
-class _PoleJob(QRunnable):
-    def __init__(self, kwargs: Dict):
+class _Job(QRunnable):
+    """Runs fn(**kwargs, progress=...) in the background."""
+
+    def __init__(self, fn, kwargs: Dict):
         super().__init__()
-        self.kwargs, self.signals = kwargs, _Signals()
+        self.setAutoDelete(False)
+        self.fn, self.kwargs, self.signals = fn, kwargs, _Signals()
         self.cancel = False                     # set to stop at the next step
 
     def _progress(self, x: float):
@@ -56,7 +59,7 @@ class _PoleJob(QRunnable):
 
     def run(self):
         try:
-            res = modal.stabilization(**self.kwargs, progress=self._progress)
+            res = self.fn(**self.kwargs, progress=self._progress)
         except Exception as e:
             res = e
         try:
@@ -66,24 +69,31 @@ class _PoleJob(QRunnable):
 
 
 class _FillButton(QPushButton):
-    """Checkable button that fills from left to right while its calculation runs."""
+    """Button that fills from left to right while its calculation runs. `idle`: style sheet when it does not
+    run; `selector`: the state that is filled."""
 
-    STYLE = ("QPushButton {{ padding: 6px; font-weight: bold }} "
-             "QPushButton:checked {{ background: {}; color: white; border: 1px solid #2c6e49; border-radius: 3px }}")
+    FILL = "{} {{ background: {}; color: white; border: 1px solid #2c6e49; border-radius: 3px }}"
     DELAY = 200                                 # ms: no flicker for quick calculations
 
-    def __init__(self, text: str):
-        super().__init__(text, checkable=True)
+    def __init__(self, text: str, base: str = "", selector: str = "QPushButton", filled: bool = False):
+        super().__init__(text)
+        self._base, self._selector = base, selector
+        self._idle = base + (self.FILL.format(selector, SOLID["go"]) if filled else "")
         self._text, self._x, self._target = text, 0.0, 0.0
         self._wait = QTimer(self, singleShot=True, interval=self.DELAY)
         self._wait.timeout.connect(self._move)
         self._anim = QVariantAnimation(self, duration=250)
         self._anim.valueChanged.connect(self._paint)
-        self.setStyleSheet(self.STYLE.format(SOLID["go"]))
+        self.setStyleSheet(self._idle)
+
+    def set_text(self, text: str):
+        self._text = text
+        self.setText(text)
 
     def start(self):
         self.finish()
         self._x = self._target = 0.0
+        self.setMinimumHeight(self.height())        # the filled style is a little lower
         self._wait.start()
 
     def set_progress(self, x: float):
@@ -95,7 +105,7 @@ class _FillButton(QPushButton):
         self._wait.stop()
         self._anim.stop()
         self.setText(self._text)
-        self.setStyleSheet(self.STYLE.format(SOLID["go"]))
+        self.setStyleSheet(self._idle)
 
     def _move(self):
         self._anim.stop()
@@ -107,8 +117,8 @@ class _FillButton(QPushButton):
         self._x = x
         a = min(max(x, 0.0), 0.998)
         self.setText(f"{self._text} · {100 * x:.0f} %")
-        self.setStyleSheet(self.STYLE.format(
-            f"qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {SOLID['go']}, stop:{a:.4f} {SOLID['go']}, "
+        self.setStyleSheet(self._base + self.FILL.format(
+            self._selector, f"qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {SOLID['go']}, stop:{a:.4f} {SOLID['go']}, "
             f"stop:{a + 0.001:.4f} {FILL_REST}, stop:1 {FILL_REST})"))
 
 
@@ -148,7 +158,8 @@ class ModalFitTab(QWidget):
         self._hover: Optional[tuple] = None     # ("pick" | "pole", index)
         self._busy = self._again = False
         self._pool = QThreadPool(self)
-        self._pool.setMaxThreadCount(1)
+        self._pool.setMaxThreadCount(2)         # one pole fit and one refinement
+        self._ref_job: Optional[_Job] = None
         self._timer = QTimer(self, singleShot=True, interval=150)
         self._timer.timeout.connect(self._start_job)
 
@@ -263,7 +274,9 @@ class ModalFitTab(QWidget):
         self.frf_type.currentIndexChanged.connect(self._data_changed)
         self.shape_type.currentIndexChanged.connect(self._update_fit)
 
-        self.stab = _FillButton("Stabilization diagram")
+        self.stab = _FillButton("Stabilization diagram", "QPushButton { padding: 6px; font-weight: bold } ",
+                                "QPushButton:checked", filled=True)
+        self.stab.setCheckable(True)
         self.stab.setToolTip("Fit poles of increasing order in the band and show them on the plot.\n"
                              "While it is on, the diagram follows every change of the band and the settings.")
         self.stab.toggled.connect(self._stab_toggled)
@@ -304,10 +317,10 @@ class ModalFitTab(QWidget):
         self.b_del.clicked.connect(self._remove_selected)
         self.b_clear = QPushButton("Clear")
         self.b_clear.clicked.connect(self._clear)
-        self.b_refine = QPushButton("Refine")
+        self.b_refine = _FillButton("Refine")
         self.b_refine.setToolTip("Adjust frequency and damping of all picked modes together so that the synthesized FRFs "
                                  "match the measured ones best (nonlinear least squares).\nImproves the damping of noisy "
-                                 "data. Pick every visible mode in the band first; click again to undo.")
+                                 "data. Pick every visible mode in the band first. Click again to stop it, or afterwards to undo it.")
         self.b_refine.clicked.connect(self._refine)
         self.b_save = QPushButton("💾 Save modes…")
         self.b_save.setToolTip("Save frequencies, damping and mode shapes as JSON, CSV and UFF 55")
@@ -779,11 +792,10 @@ class ModalFitTab(QWidget):
         self._busy, self._again = True, False
         self._job_key = self._key
         self._job_method = self.method.currentText()
-        self._job = _PoleJob(dict(freqs=self.data.freqs, H=self.Hb, deriv=self.deriv, band=self.band(),
+        self._job = _Job(modal.stabilization, dict(freqs=self.data.freqs, H=self.Hb, deriv=self.deriv, band=self.band(),
                                   max_order=self.max_order.value(), step=self.step.value(),
                                   method=modal.METHODS[self._job_method], f_tol=self.f_tol.value() / 100,
                                   z_tol=self.z_tol.value() / 100))
-        self._job.setAutoDelete(False)
         self._job.signals.done.connect(self._job_done, Qt.QueuedConnection)
         self._job.signals.progress.connect(self.stab.set_progress, Qt.QueuedConnection)
         self.stab.start()
@@ -807,6 +819,7 @@ class ModalFitTab(QWidget):
         self._again = False
         if self._busy:
             self._job.cancel = True
+        self._stop_refine()
         self._timer.stop()
         self._pool.waitForDone(10000)
 
@@ -905,7 +918,17 @@ class ModalFitTab(QWidget):
         if 0 <= r < len(self.picks):
             self._remove(r)
 
+    def _stop_refine(self):
+        """Stop a running refinement: by the user, or because the modes or the data changed."""
+        if self._ref_job is not None:
+            self._ref_job.cancel = True
+            self._ref_job = None
+            self.b_refine.finish()
+
     def _refine(self):
+        if self._ref_job is not None:
+            self._stop_refine()
+            return
         if self.fit is None:
             return
         if all(q.get("refined") for q in self.picks):       # undo
@@ -914,22 +937,33 @@ class ModalFitTab(QWidget):
             self.picks.sort(key=lambda x: x["f"])
             self._picks_changed(select=self.table.currentRow())
             return
-        QGuiApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            q = self.picks
-            f, z = modal.refine_poles(self.data.freqs, self.Hb, self.deriv, [x["f"] for x in q], [x["zeta"] for x in q],
-                                      [x["L"] for x in q], [x["band"] for x in q], self.shape_type.currentIndex() == 1,
-                                      self.res_lo.isChecked(), self.res_hi.isChecked())
-        except Exception as e:
-            self.hint.setText(f"<span style='color:{C.red}'>Refinement failed: {e}</span>")
+        q = self.picks
+        job = self._ref_job = _Job(modal.refine_poles, dict(
+            freqs=self.data.freqs, H=self.Hb, deriv=self.deriv, f=[x["f"] for x in q], zeta=[x["zeta"] for x in q],
+            L=[x["L"] for x in q], bands=[x["band"] for x in q], real_modes=self.shape_type.currentIndex() == 1,
+            lower=self.res_lo.isChecked(), upper=self.res_hi.isChecked()))
+        job.signals.progress.connect(self._refine_progress, Qt.QueuedConnection)
+        job.signals.done.connect(self._refine_done, Qt.QueuedConnection)
+        self.b_refine.start()
+        self._pool.start(job)
+
+    def _refine_progress(self, x: float):
+        if self._ref_job is not None and self.sender() is self._ref_job.signals:
+            self.b_refine.set_progress(x)
+
+    def _refine_done(self, res):
+        if self._ref_job is None or self.sender() is not self._ref_job.signals:
+            return                                          # stopped or outdated
+        self._ref_job = None
+        self.b_refine.finish()
+        if isinstance(res, Exception):
+            self.hint.setText(f"<span style='color:{C.red}'>Refinement failed: {res}</span>")
             self.hint.setVisible(True)
             return
-        finally:
-            QGuiApplication.restoreOverrideCursor()
-        for x, fx, zx in zip(q, f, z):
+        for x, f, z in zip(self.picks, *res):               # any change of the modes would have stopped the job
             x.setdefault("refined", (x["f"], x["zeta"]))    # the values before, for undo
-            x["f"], x["zeta"] = float(fx), float(zx)
-        q.sort(key=lambda x: x["f"])
+            x["f"], x["zeta"] = float(f), float(z)
+        self.picks.sort(key=lambda x: x["f"])
         self._picks_changed(select=self.table.currentRow())
 
     def _clear(self):
@@ -944,6 +978,7 @@ class ModalFitTab(QWidget):
     def _update_fit(self, *_, select: Optional[int] = None):
         if self.data is None:
             return
+        self._stop_refine()
         self.fit = None
         err = ""
         if self.picks:
@@ -988,7 +1023,7 @@ class ModalFitTab(QWidget):
         for b in (self.b_del, self.b_clear, self.b_mode):
             b.setEnabled(n > 0)
         self.b_refine.setEnabled(self.fit is not None)
-        self.b_refine.setText("Unrefine" if n and all(q.get("refined") for q in self.picks) else "Refine")
+        self.b_refine.set_text("Unrefine" if n and all(q.get("refined") for q in self.picks) else "Refine")
         self.b_save.setEnabled(self.fit is not None)
         note = err or self._twins() or (self.fit.note if self.fit is not None else "")
         self.hint.setText(note)

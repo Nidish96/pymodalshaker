@@ -772,7 +772,8 @@ The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode sh
    (MPC). Picked modes are kept when you move the band, so a wide range can be fitted band by band:
    modes inside the current band are fitted over it, the others over the band they were picked in.
    /Refine/ then adjusts f and ζ of all picked modes together to match the measured FRFs best (nonlinear
-   least squares); pick every visible mode in the band first. /Unrefine/ goes back.
+   least squares); pick every visible mode in the band first. It runs in the background and the button
+   shows the progress; click it again to stop. /Unrefine/ goes back.
 5. *Shapes*: complex or real (normal) modes, with residual terms for the modes below and above the
    band. The bars show the shape of the selected mode.
 6. *Save modes...* writes =<name>.json= (everything), =.csv= (one row per mode and point) and =.uff=

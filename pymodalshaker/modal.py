@@ -645,6 +645,76 @@ class Fit:
     bands: List[Tuple[float, float]] = field(default_factory=list)
 
 
+def _blocks(H: np.ndarray, deriv: np.ndarray, swapped: bool = False):
+    """The equations H_oi = Σ_r A_or L_ri h_r(ω) + residuals, for one known factor, as blocks with their own
+    residuals: (row of the known factor, derivative, data (nf, n), group, channels of the data). The unknown
+    factor is common to all blocks of a group. Known: L, or A if `swapped`."""
+    if swapped:
+        return [(o, int(deriv[o]), H[o].T, 0, slice(None)) for o in range(H.shape[0])]
+    return [(i, int(d), H[deriv == d, i].T, g, np.flatnonzero(deriv == d))
+            for i in range(H.shape[1]) for g, d in enumerate(np.unique(deriv))]
+
+
+class _Reduced:
+    """The kernel of _kernel for any participation, in an orthonormal basis. The columns of a mode are linear
+    in the real and imaginary part of its participation, so a single QR per derivative serves all blocks; the
+    first nz coordinates are the residuals, and dropping them eliminates the residuals. `slopes`: pairs of
+    pole sets (p+, p-, step) whose differences are added as further columns."""
+
+    def __init__(self, w, p, derivs, real_modes: bool, lower: bool, upper: bool, slopes=()):
+        n = p.size
+        self.nc = nc = n if real_modes else 2 * n
+        self.owner = np.tile(np.arange(n), nc // n)            # the mode of each column
+        self.Q, self.R, self.nz = {}, {}, 0
+        for d in {int(d) for d in derivs}:
+            unit = [np.full((n, 1), u) for u in (1.0, 1j)]
+            K = [_kernel(w, p, u, d, real_modes, lower, upper)[0] for u in unit]
+            D = [(_kernel(w, a, u, d, real_modes, False, False)[0] - _kernel(w, b, u, d, real_modes, False, False)[0]) / h
+                 for a, b, h in slopes for u in unit]
+            self.nz = K[0].shape[1] - nc
+            Y = np.concatenate([K[0][:, nc:], K[0][:, :nc], K[1][:, :nc], *D], axis=1)
+            self.Q[d], R = np.linalg.qr(np.concatenate([Y.real, Y.imag]))
+            self.R[d] = [R[self.nz:, self.nz + c * nc:self.nz + (c + 1) * nc] for c in range(2 + len(D))]
+
+    def project(self, d: int, B: np.ndarray) -> np.ndarray:
+        return self.Q[d].T @ np.concatenate([B.real, B.imag])
+
+    def columns(self, d: int, k: np.ndarray, part: int = 0) -> np.ndarray:
+        """Reduced columns of the modes (part 0) or of slope pair `part` for the participations k (n,)."""
+        a, b = self.R[d][2 * part:2 * part + 2]
+        return a * k.real[self.owner] + b * k.imag[self.owner]
+
+
+def _factor(red: _Reduced, known, blocks, data, n_out: int, weights=None):
+    """Least-squares unknown factor (n_out, n) for the known one (n_blocks, n), and the coefficients per
+    group. data: the projected data of the blocks."""
+    n, small, c = known.shape[1], {}, {}
+    for (i, d, _, g, _), y in zip(blocks, data):
+        q = 1.0 if weights is None else weights[i]
+        small.setdefault(g, []).append((q * red.columns(d, known[i]), q * y[red.nz:]))
+    out = np.zeros((n_out, n), complex)
+    for (_, _, _, g, ch) in blocks:
+        if g not in c:
+            R, y = (np.concatenate(x) for x in zip(*small[g]))
+            u = np.linalg.norm(R, axis=0)
+            u[u == 0] = 1.0
+            c[g] = np.linalg.lstsq(R / u, y, rcond=1e-10)[0] / u[:, None]
+            out[ch] = (c[g] if red.nc == n else c[g][:n] + 1j * c[g][n:]).T
+    return out, c
+
+
+def _alternate(H, w, p, L, deriv, real_modes: bool, lower: bool, upper: bool, passes: int = 3):
+    """Residues A Lᵀ of the poles p with both factors fitted in turn, starting from L (n, n_ref); for more
+    references than responses. Returns A (n_resp, n) and L with unit rows."""
+    weights = 1 / (np.sqrt(np.mean(np.abs(H) ** 2, axis=(1, 2))) + 1e-300)
+    red = _Reduced(w, p, deriv, real_modes, lower, upper)
+    sets = [(b, [red.project(x[1], x[2]) for x in b]) for b in (_blocks(H, deriv), _blocks(H, deriv, True))]
+    for _ in range(passes):
+        A = _factor(red, L.T, *sets[0], H.shape[0])[0]
+        L = _unit_rows(_factor(red, A, *sets[1], H.shape[1], weights)[0].T)
+    return A, L
+
+
 def merge_bands(bands: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
     out: List[List[float]] = []
     for a, b in sorted(bands):
@@ -677,30 +747,16 @@ def fit_modes(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L, b
         m = np.array([lo <= b[0] and b[1] <= hi for b in bands])
         if not sel.any():
             continue
-        w, k = 2 * np.pi * freqs[sel], int(m.sum())
-        coef = lambda c: (c[:k] if real_modes else c[:k] + 1j * c[k:2 * k])
-        for _ in range(3 if rove else 0):
-            for d in np.unique(deriv):
-                o = np.flatnonzero(deriv == d)
-                K = _kernel(w, p[m], L[m], int(d), real_modes, lower, upper).reshape(ni * w.size, -1)
-                A[np.ix_(o, m)] = coef(_lstsq(K, np.moveaxis(H[o][..., sel], 0, -1).reshape(ni * w.size, -1))).T
-            size = np.sqrt(np.mean(np.abs(H[..., sel]) ** 2, axis=(1, 2)))[:, None, None] + 1e-300
-            K = np.empty((no, w.size, 0))
-            for d in np.unique(deriv):                         # the same with responses and references swapped
-                x = _kernel(w, p[m], A[:, m].T, int(d), real_modes, lower, upper)
-                K = np.zeros_like(x) if not K.size else K
-                K[deriv == d] = x[deriv == d]
-            c = _lstsq((K / size).reshape(no * w.size, -1), np.moveaxis(H[..., sel] / size, 1, -1).reshape(-1, ni))
-            L[m] = _unit_rows(coef(c).astype(complex))
-            if real_modes:
-                L[m] = L[m].real
-        for d in np.unique(deriv):
-            o = np.flatnonzero(deriv == d)
-            K = _kernel(w, p[m], L[m], int(d), real_modes, lower, upper).reshape(ni * w.size, -1)
-            B = np.moveaxis(H[o][..., sel], 0, -1).reshape(ni * w.size, o.size)
-            c = _lstsq(K, B)
-            A[np.ix_(o, m)] = coef(c).T
-            synth[np.ix_(o, np.arange(ni), sel)] = np.moveaxis((K @ c).reshape(ni, w.size, o.size), -1, 0)
+        w = 2 * np.pi * freqs[sel]
+        if rove:
+            L[m] = _alternate(H[..., sel], w, p[m], L[m], deriv, real_modes, lower, upper)[1]
+        blocks = _blocks(H[..., sel], deriv)
+        red = _Reduced(w, p[m], deriv, real_modes, lower, upper)
+        data = [red.project(x[1], x[2]) for x in blocks]
+        A[:, m], c = _factor(red, L[m].T, blocks, data, no)
+        for (i, d, _, g, ch), y in zip(blocks, data):
+            y = red.Q[d] @ np.concatenate([y[:red.nz], red.columns(d, L[m][:, i]) @ c[g]])
+            synth[np.ix_(ch, [i], sel)] = (y[:w.size] + 1j * y[w.size:]).T[:, None]
     ok = np.isfinite(synth[0, 0])
     err = np.sum(np.abs(H[..., ok] - synth[..., ok]) ** 2, axis=-1)
     ref = np.sum(np.abs(H[..., ok]) ** 2, axis=-1) + 1e-300
@@ -710,40 +766,90 @@ def fit_modes(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L, b
 
 
 def refine_poles(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L, bands, real_modes: bool = False,
-                 lower: bool = True, upper: bool = True):
+                 lower: bool = True, upper: bool = True, progress: Optional[Callable[[float], None]] = None):
     """Nonlinear least squares: adjust f and ζ of all chosen poles together so that the synthesized FRFs
     match the measured ones best; the shapes and residuals are re-solved in every step (variable
-    projection), the participation is kept. Returns (f, zeta)."""
-    from scipy.optimize import least_squares
+    projection, Kaufman's Jacobian, Levenberg-Marquardt), the participation is kept. With more references
+    than responses the roles are swapped. Returns (f, zeta). `progress` as for stabilization."""
     f, zeta = np.array(f, float), np.array(zeta, float)
-    L = np.asarray(L, complex).reshape(f.size, H.shape[1])
+    (no, ni, _), report = H.shape, progress or (lambda x: None)
+    L = np.asarray(L, complex).reshape(f.size, ni)
     if real_modes:
         L = real_participation(L).astype(complex)
-    for lo, hi in merge_bands(bands):
+    merged = merge_bands(bands)
+    report(0.0)
+    for b, (lo, hi) in enumerate(merged):
         sel = (freqs >= lo) & (freqs <= hi)
-        m = np.flatnonzero([lo <= b[0] and b[1] <= hi for b in bands])
-        w, f0, z0 = 2 * np.pi * freqs[sel], f[m], zeta[m]
-        groups = []
-        for d in np.unique(deriv):
-            B = np.moveaxis(H[deriv == d][..., sel], 0, -1).reshape(H.shape[1] * w.size, -1)
-            groups.append((int(d), B))
-        size = np.sqrt(sum(np.sum(np.abs(B) ** 2) for _, B in groups)) or 1.0
-
-        def unpack(x):                                  # f in half-bandwidths, ζ logarithmic
-            return f0 * (1 + z0 * x[:m.size]), z0 * np.exp(x[m.size:])
-
-        def residual(x):
-            fx, zx = unpack(x)
-            p = 2 * np.pi * fx * (-zx + 1j * np.sqrt(1 - zx ** 2))
-            out = []
-            for d, B in groups:
-                K = _kernel(w, p, L[m], d, real_modes, lower, upper).reshape(B.shape[0], -1)
-                e = (K @ _lstsq(K, B) - B).ravel() / size
-                out += [e.real, e.imag]
-            return np.concatenate(out)
-        res = least_squares(residual, np.zeros(2 * m.size), bounds=(-3, 3), max_nfev=25, xtol=1e-7, ftol=1e-9)
-        f[m], zeta[m] = unpack(res.x)
+        m = np.flatnonzero([lo <= x[0] and x[1] <= hi for x in bands])
+        w, X = 2 * np.pi * freqs[sel], H[..., sel]
+        swap = ni > no
+        # swapped: the known factor is updated in between; (start, share) of every pass for the progress
+        for at, part in ((0.0, 0.5), (0.5, 0.25), (0.75, 0.25)) if swap else ((0.0, 1.0),):
+            known, start = L[m].T, (f[m].copy(), zeta[m].copy())
+            if swap:
+                pole = 2 * np.pi * f[m] * (-zeta[m] + 1j * np.sqrt(1 - zeta[m] ** 2))
+                known, new = _alternate(X, w, pole, L[m], deriv, real_modes, lower, upper)
+                L[m] = new
+            f[m], zeta[m] = _refine_band(w, _blocks(X, deriv, swap), known, *start, real_modes, lower, upper,
+                                         lambda x: report(float(b + at + part * x) / len(merged)))
     return f, zeta
+
+
+def _refine_band(w, blocks, known, f0, z0, real_modes, lower, upper, report, max_iter: int = 40, tol: float = 1e-5):
+    n = f0.size
+    size = sum(np.sum(np.abs(x[2]) ** 2) for x in blocks) or 1.0
+
+    def poles(x):                                              # f in half-bandwidths, ζ logarithmic
+        fx, zx = f0 * (1 + z0 * x[:n]), np.minimum(z0 * np.exp(x[n:]), 0.99)
+        return fx, zx, 2 * np.pi * fx * (-zx + 1j * np.sqrt(1 - zx ** 2))
+
+    def evaluate(x):
+        """Error, JᵀJ and -Jᵀr from the products of [modes, their derivatives, data]: one pass over the data."""
+        h, slopes, sums, error = 1e-4, [], {}, size
+        for t in (0, 1):
+            e = h * (np.arange(2 * n) // n == t)
+            slopes.append((poles(x + e)[2], poles(x - e)[2], 2 * h))
+        red = _Reduced(w, poles(x)[2], [b[1] for b in blocks], real_modes, lower, upper, slopes)
+        nc = red.nc
+        for i, d, B, g, _ in blocks:
+            y = red.project(d, B)
+            error -= np.sum(y[:red.nz] ** 2)
+            Y = np.concatenate([*(red.columns(d, known[i], t) for t in range(3)), y[red.nz:]], axis=1)
+            sums[g] = sums.get(g, 0) + Y[:, :3 * nc].T @ Y
+        JJ, Jr = np.zeros((2 * n, 2 * n)), np.zeros(2 * n)
+        par = np.concatenate([red.owner, red.owner + n])       # the parameter of each derivative column
+        for G in sums.values():
+            KK, KD, KB = G[:nc, :nc], G[:nc, nc:3 * nc], G[:nc, 3 * nc:]
+            u = 1 / np.sqrt(np.diag(KK) + 1e-300)
+            inv = np.linalg.pinv(KK * u[:, None] * u, rcond=1e-13, hermitian=True) * u[:, None] * u
+            c = inv @ KB
+            error -= np.sum(c * KB)
+            M = (G[nc:3 * nc, nc:3 * nc] - KD.T @ inv @ KD) * np.tile(c @ c.T, (2, 2))
+            v = np.sum((G[nc:3 * nc, 3 * nc:] - KD.T @ c) * np.tile(c, (2, 1)), axis=1)
+            np.add.at(JJ, (par[:, None], par[None, :]), M)
+            np.add.at(Jr, par, v)
+        return error / size, JJ / size, Jr / size
+
+    x, lam, first, share = np.zeros(2 * n), 1e-3, None, 0.0
+    err, JJ, Jr = evaluate(x)
+    for it in range(max_iter):
+        step = np.linalg.solve(JJ + np.diag(lam * np.diag(JJ) + 1e-300), Jr)
+        new = np.clip(x + step, -3, 3)
+        change = np.max(np.abs(new - x))
+        trial = evaluate(new)
+        better = trial[0] <= err
+        gain = err - trial[0]
+        if better:
+            x, (err, JJ, Jr) = new, trial
+        first = first or max(change, 10 * tol)
+        # the steps shrink from the first one to the tolerance
+        share = max(share, (it + 1) / max_iter, min(1.0, np.log(first / max(change, tol)) / np.log(first / tol)))
+        report(share)
+        if change < tol or (better and gain < 1e-12) or lam > 1e8:
+            break
+        lam = lam / 10 if better else lam * 10
+    report(1.0)
+    return poles(x)[:2]
 
 
 def _roving(responses: List[Dict], references: List[Dict]) -> bool:
