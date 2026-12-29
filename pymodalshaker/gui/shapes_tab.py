@@ -324,7 +324,9 @@ class ModeShapesTab(QWidget):
         self.b_mac.setChecked(True)
         self.b_mac.setToolTip("Modal assurance criterion between the test and the FE modes")
         self.b_mac.toggled.connect(self._draw_mac)
-        self.b_save, m = self._menu_button("💾 Save")
+        self.b_save, m = _FillButton("💾 Save"), QMenu(self)
+        m.setToolTipsVisible(True)
+        self.b_save.setMenu(m)
         self.a_exp = m.addAction("Expanded shapes…", lambda: self._save_shapes("expanded"))
         self.a_test = m.addAction("Test shapes…", lambda: self._save_shapes("test"))
         m.addAction("Picture…", self._save_picture)
@@ -453,29 +455,35 @@ class ModeShapesTab(QWidget):
         if p:
             self.open_fe(p)
 
-    def _run(self, fn, then):
-        """fn(progress=...) in the background, then then(result)."""
-        self._then = then
+    def _run(self, fn, then, saving: bool = False):
+        """fn(progress=...) in the background, then then(result). saving: a file is written, not read."""
+        self._then, self._saving = then, saving
         self._job = _Job(fn, {})
-        self._job.signals.progress.connect(self.b_fe.set_progress)
-        self._job.signals.progress.connect(self.load_progress)
+        button = self.b_save if saving else self.b_fe
+        self._job.signals.progress.connect(button.set_progress)
         self._job.signals.done.connect(self._done)
-        for b in (self.b_fe, self.b_more):
+        for b in (self.b_fe, self.b_more, self.b_save):
             b.setEnabled(False)
-        self.b_fe.start()
-        self.loading.emit(True)
+        button.start()
+        if not saving:
+            self._job.signals.progress.connect(self.load_progress)
+            self.loading.emit(True)
         self._pool.start(self._job)
 
     def _done(self, res):
         self._job = None
-        self.b_fe.finish()
-        self.loading.emit(False)
-        for b in (self.b_fe, self.b_more):
+        (self.b_save if self._saving else self.b_fe).finish()
+        if not self._saving:
+            self.loading.emit(False)
+        for b in (self.b_fe, self.b_more, self.b_save):
             b.setEnabled(True)
         if isinstance(res, _Cancelled):
             return
         if isinstance(res, Exception):
-            QMessageBox.warning(self, "FE result", f"The file could not be read.\n\n{res}")
+            if self._saving:
+                QMessageBox.warning(self, "Save", f"Not saved: {res}")
+            else:
+                QMessageBox.warning(self.window(), "FE result", f"The file could not be read.\n\n{res}")
             return
         self._then(res)
 
@@ -483,18 +491,23 @@ class ModeShapesTab(QWidget):
         """Read an FE model in the background; geometry: a saved geometry to use with it."""
         if self._job is None:
             self._run(lambda progress: fe.read_med(path, progress), lambda m: self._loaded(m, geometry))
+        elif self._saving:
+            QMessageBox.information(self.window(), "FE result", "The shapes are still being saved. Please try again in a "
+                                                                "moment.")
 
     def _loaded(self, m: fe.FEModel, geometry: Optional[Dict]):
         inside = len(m.points) - int(m.on_surface.sum())
-        if m.solid and inside:
+        if m.solid:
             only = geometry.get("surface_only") if geometry else None
             if only is None:
                 box = QMessageBox(QMessageBox.Question, "Solid mesh",
-                                  f"{os.path.basename(m.path)} is a solid mesh with {len(m.points):,} nodes, "
-                                  f"{len(m.points) - inside:,} of them on the surface.\n\nImport only the surface?",
-                                  QMessageBox.NoButton, self)
-                box.setInformativeText("The surface is enough to see and expand the shapes. The whole mesh only adds the "
-                                       "inner nodes to the MAC and to saved files.")
+                                  f"{os.path.basename(m.path)} is a 3-D solid mesh with {len(m.points):,} nodes, "
+                                  + (f"{len(m.points) - inside:,} of them on the surface." if inside else
+                                     "all of them on the surface.") + "\n\nImport only the surface results?",
+                                  QMessageBox.NoButton, self.window())
+                box.setInformativeText("The surface is enough to see and expand the shapes, and faster. You can still save "
+                                       "expanded shapes on the full model later." +
+                                       (" The whole mesh adds the inner nodes to the MAC." if inside else ""))
                 yes = box.addButton("Surface only", QMessageBox.AcceptRole)
                 box.addButton("Whole mesh", QMessageBox.RejectRole)
                 box.setDefaultButton(yes)
@@ -503,7 +516,7 @@ class ModeShapesTab(QWidget):
             if only:
                 m = m.only_surface()
         if len(m.fields) > 1 and geometry is None:
-            name, ok = QInputDialog.getItem(self, "Mode shapes", "The file has several displacement fields. Use:",
+            name, ok = QInputDialog.getItem(self.window(), "Mode shapes", "The file has several displacement fields. Use:",
                                             m.fields, 0, False)
             if ok and name != m.fieldname:
                 self._run(lambda progress: fe.read_med_modes(m.path, m, name, progress),
@@ -1507,7 +1520,27 @@ class ModeShapesTab(QWidget):
         v.update()
 
     # ------------------------------------------------------------------ saving
+    def _ask_full(self) -> Optional[bool]:
+        """Expanded shapes of a solid: on the full model (True) or on the surface? None: cancelled."""
+        m = self.model
+        if not m.solid:
+            return m.kept is None
+        box = QMessageBox(QMessageBox.Question, "Save expanded shapes", "Save the expanded shapes on the full model?",
+                          QMessageBox.Cancel, self.window())
+        box.setInformativeText(
+            f"Full model: all {m.n_file:,} nodes; .vtu files also get the volume elements"
+            + (". The FE file is read again for this." if m.kept is not None else ".")
+            + f"\nSurface only: {int(m.on_surface.sum()):,} nodes, a smaller file.")
+        full = box.addButton("Full model", QMessageBox.YesRole)
+        skin = box.addButton("Surface only", QMessageBox.NoRole)
+        box.setDefaultButton(full if m.kept is None else skin)
+        box.exec()
+        return {full: True, skin: False}.get(box.clickedButton())
+
     def _save_shapes(self, what: str):
+        full = self._ask_full() if what == "expanded" else False
+        if full is None or self._job is not None:
+            return
         base = os.path.splitext(self._dir() and self.model.path if self.model else "")[0]
         p, kind = QFileDialog.getSaveFileName(self, f"Save {what} shapes", f"{base}_{what}.vtu" if base else
                                               os.path.join(self._dir(), f"{what}_shapes.vtu"),
@@ -1515,13 +1548,17 @@ class ModeShapesTab(QWidget):
         if p:
             if not p.lower().endswith((".vtu", ".uff", ".unv")):
                 p += ".uff" if "uff" in kind else ".vtu"
-            self._try(lambda: self.save_shapes(p, what))
+            if what == "expanded":
+                m, e, t = self.model, self.exp, self.test
+                self._run(lambda progress: fe.save_expanded(p, m, e, t.f, t.zeta, full, progress), lambda _: None, True)
+            else:
+                self._try(lambda: self.save_shapes(p, what))
 
-    def save_shapes(self, path: str, what: str = "expanded"):
+    def save_shapes(self, path: str, what: str = "expanded", full: Optional[bool] = None):
+        """full: expanded shapes on the whole mesh; None: as it was imported."""
         t, m = self.test, self.model
         if what == "expanded":
-            phi = np.array([self.exp.shape(m.phi, k) for k in range(len(t.f))])
-            fe.save_shapes(path, m.points, m.ids, m.surface.tris, m.lines, phi, t.f, t.zeta, os.path.basename(m.path))
+            fe.save_expanded(path, m, self.exp, t.f, t.zeta, m.kept is None if full is None else full)
             return
         at = np.flatnonzero(~np.isnan(self._pos).any(axis=1))
         new = np.full(len(self.sensors), -1)

@@ -870,8 +870,8 @@ takes a saved modal model (=.json=) instead.
 
 ** FE model
 /Open FE result…/ reads a MED file (=.rmed=, =.med=) of Code_Aster / Salome-Meca: mesh, node and element groups,
-and the displacement field with one step per mode. If a solid mesh has inner nodes, the program asks whether to
-import only its surface; that is enough for the shapes and the expansion. If mesh and modes are in two files, open
+and the displacement field with one step per mode. For a 3-D solid mesh the program asks whether to
+import only the surface results; that is enough for the shapes and the expansion. If mesh and modes are in two files, open
 the mesh and then use /More → Add FE modes from another file…/.
 
 ** Sensors
@@ -918,7 +918,9 @@ modes at the measured directions \(\Phi_a\) and on all nodes \(\Phi_n\):
 /Overlay/ shows the expanded shape with the measured motion (orange) and the expansion in the same directions
 (blue): the closer the two, the better. Drag to rotate, Shift + drag to move, use the wheel to zoom.
 /Save/ writes the expanded or the test shapes with their mesh as =.vtu= (ParaView) or =.uff= (datasets 15, 82
-and 55, global directions). /More → Save geometry…/ keeps the sensors, lines, basis and the path of the FE file.
+and 55, global directions). For the expanded shapes of a 3-D solid the program asks whether to save them on the full
+model or only on the surface. The full model has all nodes, and in =.vtu= files the volume elements. If only the surface was
+imported, the FE file is read again for this, so it must still be in its place. /More → Save geometry…/ keeps the sensors, lines, basis and the path of the FE file.
 
 * Sensor placement
 #+CAPTION: Sensor placement: model, modes, settings and sensors (left), estimated places on the benefit map (centre), AutoMAC and the effect of the number of sensors (right).

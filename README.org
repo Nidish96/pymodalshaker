@@ -798,8 +798,8 @@ RFP, IRFP, LSCE/PTD, ERA, the subspace method and the refinement are independent
 The /Mode Shapes/ tab shows the modes picked in /Modal Fitting/ (or saved ones: /More → Open saved modes.../) on
 the structure.
 1. *FE model* (optional): /Open FE result.../ reads the mesh, its groups and the mode shapes from a MED file
-   (=.rmed=, =.med=) of Code_Aster / Salome-Meca; dropping the file works too. For solid meshes the program asks
-   whether to import only the surface.
+   (=.rmed=, =.med=) of Code_Aster / Salome-Meca; dropping the file works too. For 3-D solid meshes the program asks
+   whether to import only the surface results.
 2. *Sensors*: every node of the test has a row in the table.
    - With an FE model: /Click on model/ places them one after the other, and /Add/ takes a node group or FE node
      numbers. /Order → Around X, Y, Z/ and /Reverse/ put the numbers in the order of the test.
@@ -820,7 +820,8 @@ the structure.
 4. *Display*: geometry, test shape, expanded shape, overlay of both, or FE mode, animated. The MAC panel compares
    test and FE modes; click on a cell to see both.
 5. *Save*: shapes with their mesh as =.vtu= (ParaView) or =.uff= (datasets 15, 82, 55), a picture, and the
-   geometry (/More → Save geometry.../) to use it again.
+   geometry (/More → Save geometry.../) to use it again. For 3-D solids the program asks whether
+   to save the expanded shapes on the full model or on the surface.
 
 The 3-D view needs OpenGL 2 or newer; without it the tab still calculates and saves. The workflow follows
 [[https://github.com/Nidish96/SDynPy-WorkBench][SDynPy WorkBench]].
@@ -870,6 +871,7 @@ six pole solvers, nonlinear refinement, relabelling of node IDs.
 Mode Shapes tab: FE results from MED files, sensors with local axes, animated shapes, SEREP expansion, MAC.
 Sensor placement wizard (Tools menu): estimates good sensor places from the FE modes; sensors can be moved and edited.
 Sensors can be reordered, selected and deleted in the table and on the model, with undo and redo (both tabs).
+Expanded shapes of solids can be saved on the full model, with its volume elements, or on the surface.
 Switching between light and dark mode recolours all tabs again (it did not with Qt 6.12).
 
 ** 0.1.0b1 (4 November 2026) --- first beta
