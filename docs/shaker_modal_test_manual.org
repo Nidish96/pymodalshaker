@@ -897,6 +897,11 @@ the mesh and then use /More → Add FE modes from another file…/.
   node back, and drawing over an existing line removes it. The lines are also written as text (1-2-3-1, 5-6), which
   you can edit. /Loop/ connects all nodes in the order of their numbers. The lines move with every shape and are
   saved with the geometry.
+- *Inputs*: where the shaker or hammer acts, as test node and local axis (1-X) or global direction (5(0, 0, -1)), with
+  commas between several. Or switch on /Click/, click a node and choose the direction. The blue arrow shows the force.
+  If the field is empty, up to three references of the measurement are shown.
+- *Lists*: /More → Save node list…/ and /Load node list…/ keep sensors, local axes and inputs as CSV
+  (Section [[sec:lists]]).
 - *Without an FE model*: type the coordinates or paste rows with node, x, y, z. /Lines/ and /Faces/ connect the
   nodes; faces also give the outward normals.
 
@@ -965,7 +970,25 @@ of thumb. The /Benefit map/ colours the surface by what one more sensor would ad
 - /Keep/: the next estimate does not change this sensor. It is ticked when you add or change a sensor yourself.
 - /Not here/ deletes the selected sensors and excludes the places around them from the next estimate.
 - /Use in tab 6/ makes the sensors the test nodes 1, 2, … of the Mode Shapes tab. A sensor along the surface normal
-  has its local X axis there. /Save list…/ writes nodes, coordinates and directions as CSV.
+  has its local X axis there.
+
+** Inputs
+The page /Inputs/ holds the positions of the shaker or hammer. /Add by click/ and choose the direction of the force:
+along the surface normal (-Normal pushes into the part), a global axis or any vector. Drag an input to move it.
+- The column /Input/ of the mode table shows how much a mode moves at the best input along the force, in percent of its
+  largest motion. Below 10 % the mode is hardly excited; the input is then close to a node line of this mode.
+- The /Input map/ colours the surface by the weakest mode: yellow places excite all modes to measure. With an input
+  selected, it shows the best places for this one.
+- /Sensor at input/ puts a sensor there that measures along the force. Such a drive point is needed to scale the mode
+  shapes to unit modal mass.
+The inputs do not change the estimated sensor locations.
+
+** Node lists
+<<sec:lists>>/Save list…/ writes the sensors and inputs as CSV, one row per measured direction: type, number, FE node, coordinates
+and global direction. /Load list…/ (or dropping the file) reads it again, in this tab or in the Mode Shapes tab. Other
+files work too: only FE node numbers, or the columns node, x, y, z, with or without a header line. If a node number
+does not fit the coordinates, the nearest node is used. A loaded list replaces the present one; Ctrl+Z brings that
+back. Loaded sensors are ticked at /Keep/.
 
 * Hardware notes
 - *Delta-sigma rates.* NI 9234/9232/9250/9235/9236/9260 support only discrete rates (master
@@ -1044,7 +1067,8 @@ pymodalshaker/
   results.py         reading saved runs back (Data Viewer)
   modal.py           modal fitting: indicator functions, pole solvers, mode shapes
   fe.py              MED files, sensor axes, SEREP expansion, MAC
-  placement.py       optimal sensor placement
+  placement.py       optimal sensor placement, excitation by the inputs
+  nodelist.py        lists of sensors and inputs as CSV
   export.py          UFF 58 and TDMS writers
   gui/               PySide6 tabs and widgets
 #+end_example

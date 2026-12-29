@@ -103,14 +103,15 @@ class SensorTable(QTableWidget):
         self.b_undo = button("↶", "Undo (Ctrl+Z)", lambda: self.undo.emit(True))
         self.b_redo = button("↷", "Redo (Ctrl+Shift+Z)", lambda: self.undo.emit(False))
 
-    def heading(self, title: str) -> QHBoxLayout:
+    def heading(self, title: str, order: bool = True) -> QHBoxLayout:
         """Title of the table with the buttons on its right."""
         h = QHBoxLayout()
         h.setSpacing(3)
         h.addWidget(QLabel(title))
         h.addStretch(1)
         for b in (self.b_up, self.b_down, self.b_order, self.b_del, self.b_undo, self.b_redo):
-            h.addWidget(b)
+            if b is not self.b_order or order:
+                h.addWidget(b)
         return h
 
     def install(self, tab: QWidget):
@@ -144,7 +145,7 @@ class SensorTable(QTableWidget):
                                ("Make first", lambda: self.move(0), self.b_up.isEnabled()),
                                ("Make last", lambda: self.move(n), self.b_down.isEnabled()),
                                (None, None, None),
-                               (f"Delete {len(rows)} sensors\tDel" if len(rows) > 1 else "Delete\tDel", self.delete, bool(rows)),
+                               (f"Delete {len(rows)}\tDel" if len(rows) > 1 else "Delete\tDel", self.delete, bool(rows)),
                                ("Delete all", lambda: self.remove.emit(list(range(n))), True)):
             if text is None:
                 m.addSeparator()

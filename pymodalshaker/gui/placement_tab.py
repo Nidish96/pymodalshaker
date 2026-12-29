@@ -9,25 +9,27 @@ them, and move, add or delete them. The FE model is the one of the Mode Shapes t
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import replace
 from typing import List, Optional
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
-                               QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
-                               QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
+                               QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
-from .. import fe, placement
-from ..placement import NORMAL, TRIAX, Spot
+from .. import fe, nodelist, placement
+from ..placement import NORMAL, TRIAX, WEAK, Drive, Spot
 from . import view3d
 from .colors import C
 from .modal_fit import _Cancelled, _FillButton, _Job
 from .sensor_table import History, SensorTable
-from .view3d import LINES, POINTS, TRIANGLES, View3D
+from .view3d import LINES, POINTS, TRIANGLES, View3D, arrow, arrow_label
 
+LIST_FILTER = "Node list (*.csv *.txt);;All files (*)"
 NUM, NODE, DIR, KEEP, SHARE = range(5)                          # columns of the sensor table
 
 HELP = """<p><b>Colour grid (AutoMAC)</b><br>Can your sensors tell two modes apart? Each cell compares two modes using only what
@@ -36,7 +38,8 @@ itself, always 1. <b>You want everything else dark.</b></p>
 <p><b>Max. AutoMAC curve</b><br>The worst cell off the diagonal, for different numbers of sensors. Lower is better; where it
 gets flat, more sensors hardly help. Red diamond: your sensors now. Dashed line: the number set on the left.</p>
 <p><b>Colours on the model (benefit map)</b><br>Where one more sensor would help: yellow = most, dark = little. In the
-<i>FE mode</i> display they show how much the mode moves instead.</p>"""
+<i>FE mode</i> display they show how much the mode moves instead. On the <i>Inputs</i> page, yellow is where a shaker or
+hammer excites all modes to measure; dark places are near a node line of some mode.</p>"""
 
 
 class PlacementTab(QWidget):
@@ -48,6 +51,7 @@ class PlacementTab(QWidget):
         self.shapes = shapes
         self.model: Optional[fe.FEModel] = None
         self.spots: List[Spot] = []
+        self.drives: List[Drive] = []                   # inputs: shaker or hammer
         self.target: List[int] = []                     # FE modes to measure
         self.excluded = np.zeros(0, bool)               # nodes that cannot carry a sensor
         self.quality: Optional[placement.Quality] = None
@@ -103,8 +107,11 @@ class PlacementTab(QWidget):
         self.b_modes.clicked.connect(lambda: self.shapes._browse_modes(self))
         self.info = QLabel(wordWrap=True)
 
-        self.t_modes = t = self._table(["FE", "f (Hz)"])
+        self.t_modes = t = self._table(["FE", "f (Hz)", "Input"])
         t.setToolTip("Tick the modes the test has to measure")
+        t.horizontalHeaderItem(2).setToolTip("How well the inputs excite the mode: its motion at the best input along the "
+                                             "force,\nin percent of its largest motion. Near 0 the test will not see it.")
+        t.setColumnHidden(2, True)
         t.setEditTriggers(QAbstractItemView.NoEditTriggers)
         t.setSelectionMode(QAbstractItemView.SingleSelection)
         t.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -162,7 +169,7 @@ class PlacementTab(QWidget):
         self.b_add = QPushButton("Add by click")
         self.b_add.setCheckable(True)
         self.b_add.setToolTip("Click on the model to add sensors")
-        self.b_add.toggled.connect(self._add_mode)
+        self.b_add.toggled.connect(lambda on: self._add_mode(on, self.b_add_in))
         self.b_not = QPushButton("Not here")
         self.b_not.setToolTip("Nothing can be mounted there: delete the selected sensors and keep the estimation away from\n"
                               "these places (within the smallest distance)")
@@ -171,12 +178,17 @@ class PlacementTab(QWidget):
         self.b_allow.setFlat(True)
         self.b_allow.setToolTip("Allow the excluded places again")
         self.b_allow.clicked.connect(self._allow)
+        self._build_inputs()
         self.b_use = QPushButton("Use in tab 6 →")
-        self.b_use.setToolTip("Take these sensors over as the test nodes of the Mode Shapes tab")
+        self.b_use.setToolTip("Take these sensors and inputs over as the test nodes of the Mode Shapes tab")
         self.b_use.clicked.connect(self._use)
         self.b_csv = QPushButton("💾 Save list…")
-        self.b_csv.setToolTip("Node numbers, coordinates and directions as CSV")
+        self.b_csv.setToolTip("Sensors and inputs with node numbers, coordinates and directions as CSV")
         self.b_csv.clicked.connect(self._save)
+        self.b_load = QPushButton("Load list…")
+        self.b_load.setToolTip("A list saved here or in tab 6, or a text file with FE node numbers or with node, x, y, z.\n"
+                               "You can also drop it on the tab.")
+        self.b_load.clicked.connect(self._browse_list)
         self.note = QLabel(wordWrap=True)
 
         form = QFormLayout()
@@ -202,13 +214,21 @@ class PlacementTab(QWidget):
         v.addLayout(form)
         v.addWidget(self.b_run)
         v.addWidget(self.note)
-        v.addLayout(self.t_spots.heading("<b>4 · Adjust</b>"))
-        v.addWidget(self.t_spots, 1)
-        v.addWidget(self.b_allow)
-        v.addLayout(self._row(self.b_add, self.b_not))
-        v.addLayout(self._row(self.b_use, self.b_csv))
+        page = QWidget()
+        q = QVBoxLayout(page)
+        q.setContentsMargins(4, 4, 4, 4)
+        q.addLayout(self.t_spots.heading("Adjust"))
+        q.addWidget(self.t_spots, 1)
+        q.addWidget(self.b_allow)
+        q.addLayout(self._row(self.b_add, self.b_not))
+        self.pages = QTabWidget()
+        self.pages.addTab(page, "4 · Sensors")
+        self.pages.addTab(self.inputs_page, "5 · Inputs")
+        self.pages.currentChanged.connect(self._page_changed)
+        v.addWidget(self.pages, 1)
+        v.addLayout(self._row(self.b_use, self.b_load, self.b_csv))
         self._steps = (elastic, self.e_modes, self.t_modes, self.count, self.direction, self.where, self.distance,
-                       self.method, self.b_run, self.b_add)
+                       self.method, self.b_run, self.b_add, self.b_add_in, self.b_load)
         s = QSplitter(Qt.Vertical)
         s.setChildrenCollapsible(False)
         s.addWidget(top)
@@ -216,6 +236,36 @@ class PlacementTab(QWidget):
         s.setSizes([260, 520])
         s.setMinimumWidth(350)
         return s
+
+    def _build_inputs(self):
+        self.t_in = t = SensorTable(["No.", "FE node", "Force", "Weakest"], lambda: self.model.points[
+            [d.node for d in self.drives]] if self.drives else np.zeros((0, 3)))
+        for c, tip in ((NODE, "Type another node number, or drag the input on the model"),
+                       (DIR, "Direction of the force. Normal: outwards, -Normal: into the part"),
+                       (3, "The mode to measure that this input excites least, in percent of the best place")):
+            t.horizontalHeaderItem(c).setToolTip(tip)
+        t.horizontalHeader().setSectionResizeMode(DIR, QHeaderView.Stretch)
+        t.itemChanged.connect(self._drive_edited)
+        t.itemSelectionChanged.connect(self._draw)
+        t.remove.connect(self._delete_drives)
+        t.reordered.connect(self._reorder_drives)
+        t.undo.connect(self._undo)
+        self.b_add_in = QPushButton("Add by click")
+        self.b_add_in.setCheckable(True)
+        self.b_add_in.setToolTip("Click on the model to add shaker or hammer positions")
+        self.b_add_in.toggled.connect(lambda on: self._add_mode(on, self.b_add))
+        self.b_dp = QPushButton("Sensor at input")
+        self.b_dp.setToolTip("Put a sensor at the selected inputs (or all) that measures along the force: a drive point.\n"
+                             "Without one the mode shapes cannot be scaled to unit modal mass.")
+        self.b_dp.clicked.connect(self._drive_points)
+        self.in_note = QLabel(wordWrap=True)
+        self.inputs_page = QWidget()
+        v = QVBoxLayout(self.inputs_page)
+        v.setContentsMargins(4, 4, 4, 4)
+        v.addLayout(t.heading("Shaker, hammer", order=False))
+        v.addWidget(t, 1)
+        v.addWidget(self.in_note)
+        v.addLayout(self._row(self.b_add_in, self.b_dp))
 
     def _build_right(self) -> QWidget:
         self.display = QButtonGroup(self)
@@ -234,7 +284,8 @@ class PlacementTab(QWidget):
         self.display.idClicked.connect(self._display_changed)
         self.benefit = QCheckBox("Benefit map")
         self.benefit.setChecked(True)
-        self.benefit.setToolTip("Colour of the surface: how much one more sensor would add there (yellow = most)")
+        self.benefit.setToolTip("Colour of the surface: how much one more sensor would add there (yellow = most).\n"
+                                "On the Inputs page: how well an input there would excite all modes to measure.")
         self.benefit.toggled.connect(self._draw)
         self.amp = QSlider(Qt.Horizontal)
         self.amp.setRange(1, 50)
@@ -339,7 +390,8 @@ class PlacementTab(QWidget):
                 self.view.tapped.connect(self._tapped)
                 self.view.finished.connect(lambda: self.t_spots.a_click.setChecked(False))
                 self.view.undone.connect(self.t_spots.untap)
-                self.t_spots.install_view(self.view)
+                self.view.deleted.connect(lambda: self._table_in_use().delete())
+                self.view.menu.connect(self._view_menu)
                 self.view.moved.connect(self._moved)
                 self.view.dropped.connect(lambda: self._changed())
                 self.view_lay.addWidget(self.view)
@@ -371,12 +423,13 @@ class PlacementTab(QWidget):
             t.setPalette(p)
 
     def dragEnterEvent(self, ev):
-        if any(u.toLocalFile().lower().endswith((".rmed", ".med", ".mmed")) for u in ev.mimeData().urls()):
+        if any(u.toLocalFile().lower().endswith((".rmed", ".med", ".mmed", ".csv", ".txt")) for u in ev.mimeData().urls()):
             ev.acceptProposedAction()
 
     def dropEvent(self, ev):
         path = ev.mimeData().urls()[0].toLocalFile()
-        QTimer.singleShot(0, lambda: self.shapes.open_fe(path))
+        QTimer.singleShot(0, lambda: self.load_list(path) if path.lower().endswith((".csv", ".txt")) else
+                          self.shapes.open_fe(path))
 
     def shutdown(self):
         self._stop()
@@ -398,7 +451,7 @@ class PlacementTab(QWidget):
         self.model, self._note = m, ""
         ready = m is not None and m.phi is not None
         if new:
-            self.spots, self.plan, self._phi = [], None, None
+            self.spots, self.drives, self.plan, self._phi = [], [], None, None
             self.excluded = np.zeros(len(m.points) if m is not None else 0, bool)
             self.where.blockSignals(True)
             self.where.clear()
@@ -409,6 +462,9 @@ class PlacementTab(QWidget):
             if self.view is not None and m is not None:
                 self.view.set_bounds(m.points)
         self._normals = m.surface.normals(m.points) if m is not None else None
+        if ready:
+            self._peak = placement.peaks(m.phi, np.flatnonzero(m.on_surface) if m.on_surface.any() else
+                                         np.arange(len(m.points)))
         if m is not None and not len(m.surface.tris) and self.direction.currentIndex() == 0:
             self.direction.setCurrentIndex(4)           # beams have no surface normal
         for w in self._steps:
@@ -557,21 +613,26 @@ class PlacementTab(QWidget):
         self._message(note)
         self._record()
         self._fill_spots()
+        self._fill_drives()
         self._show_quality()
         self._draw()
 
     def _record(self):
         if self.view is None or not self.view.dragging:         # a drag is one step
-            self.history.record(([(s.node, s.direction, s.keep) for s in self.spots], self.excluded.tobytes()),
-                                ([replace(s) for s in self.spots], self.excluded.copy()))
-        self.t_spots.set_history(self.history)
+            self.history.record(([(s.node, s.direction, s.keep) for s in self.spots], self.excluded.tobytes(),
+                                 [(d.node, d.direction, d.vector) for d in self.drives]),
+                                ([replace(s) for s in self.spots], self.excluded.copy(), [replace(d) for d in self.drives]))
+        for t in (self.t_spots, self.t_in):
+            t.set_history(self.history)
 
     def _undo(self, back: bool):
         state = self.history.step(back)
         if state is not None:
             self.t_spots.a_click.setChecked(False)
             self.t_spots.clearSelection()
+            self.t_in.clearSelection()
             self.spots, self.excluded = [replace(s) for s in state[0]], state[1].copy()
+            self.drives = [replace(d) for d in state[2]]
             self._changed()
 
     def _places(self) -> np.ndarray:
@@ -586,6 +647,8 @@ class PlacementTab(QWidget):
         """Number the sensors by clicking on them."""
         if on:
             self.b_add.setChecked(False)
+            self.b_add_in.setChecked(False)
+            self.pages.setCurrentIndex(0)
             self.display.button(0).setChecked(True)
             self._play()
             if self.view is not None:
@@ -593,7 +656,7 @@ class PlacementTab(QWidget):
         self._draw()
 
     def _tapped(self, r: int):
-        if self.t_spots.a_click.isChecked():
+        if self.t_spots.a_click.isChecked() and r < len(self.spots):
             self.t_spots.tapped(r)
 
     def _fill_spots(self):
@@ -627,7 +690,7 @@ class PlacementTab(QWidget):
         self.b_allow.setText(f"{n} node(s) excluded · allow again")
         self.b_allow.setVisible(n > 0)
         for b in (self.b_use, self.b_csv):
-            b.setEnabled(bool(self.spots))
+            b.setEnabled(bool(self.spots or self.drives))
 
     def _direction_chosen(self, box: QComboBox):
         r = next(r for r in range(self.t_spots.rowCount()) if self.t_spots.cellWidget(r, DIR) is box)
@@ -664,8 +727,9 @@ class PlacementTab(QWidget):
         if s.direction == NORMAL and not np.linalg.norm(self._normals[node]) > 0:
             s.direction = TRIAX
 
-    def _add_mode(self, on: bool):
+    def _add_mode(self, on: bool, other: QPushButton):
         if on:
+            other.setChecked(False)
             self.t_spots.a_click.setChecked(False)
             self.display.button(0).setChecked(True)
             self._play()
@@ -674,6 +738,9 @@ class PlacementTab(QWidget):
     def _clicked(self, k: int):
         """A click on the mesh, not on a sensor."""
         node = int(self._pick[k])
+        if self.b_add_in.isChecked():
+            self._add_drive(node)
+            return
         if not self.b_add.isChecked() or any(s.node == node for s in self.spots):
             return
         d = self._direction()
@@ -688,11 +755,23 @@ class PlacementTab(QWidget):
         self._changed()
 
     def _grabbed(self, r: int):
-        if not self.t_spots.a_click.isChecked():
-            self.t_spots.grabbed(r)
+        if self.t_spots.a_click.isChecked():
+            return
+        self.pages.setCurrentIndex(int(r >= len(self.spots)))
+        self._table_in_use().grabbed(r - len(self.spots) if r >= len(self.spots) else r)
+
+    def _view_menu(self, r: int, at: QPoint):
+        self.pages.setCurrentIndex(int(r >= len(self.spots)))
+        self._table_in_use().view_menu(r - len(self.spots) if r >= len(self.spots) else r, at)
 
     def _moved(self, k: int):
-        rows, node = self.t_spots.chosen(), int(self._pick[k])
+        rows, node = self._table_in_use().chosen(), int(self._pick[k])
+        if self.pages.currentIndex() == 1:
+            if len(rows) == 1 and self.drives[rows[0]].node != node:
+                self.drives[rows[0]].node = node
+                self._valid(self.drives[rows[0]])
+                self._changed()
+            return
         if len(rows) == 1 and not any(s.node == node for s in self.spots):
             self._put(self.spots[rows[0]], node)
             self._changed()
@@ -715,6 +794,149 @@ class PlacementTab(QWidget):
     def _allow(self):
         self.excluded[:] = False
         self._changed()
+
+    # ------------------------------------------------------------------ inputs
+    def _table_in_use(self) -> SensorTable:
+        return (self.t_spots, self.t_in)[self.pages.currentIndex()]
+
+    def _page_changed(self, k: int):
+        (self.b_add if k else self.b_add_in).setChecked(False)
+        if k:
+            self.t_spots.a_click.setChecked(False)
+        self.benefit.setText("Input map" if k else "Benefit map")
+        self._draw()
+
+    def _valid(self, d: Drive):
+        """Without a surface normal another direction is needed: the axis that moves most."""
+        if d.direction.endswith(NORMAL) and not np.linalg.norm(self._normals[d.node]) > 0:
+            move = np.abs(self._phi[:, d.node]).sum(axis=0) if self._phi is not None else np.array([0, 0, 1])
+            d.direction = "XYZ"[int(np.argmax(move))]
+
+    def _add_drive(self, node: int):
+        if not any(d.node == node for d in self.drives):
+            self.drives.append(Drive(node))
+            self._valid(self.drives[-1])
+            self._changed()
+
+    def _delete_drives(self, rows: List[int]):
+        self.t_in.clearSelection()
+        self.drives = [d for r, d in enumerate(self.drives) if r not in rows]
+        self._changed()
+
+    def _reorder_drives(self, order: List[int], rows: List[int]):
+        self.drives = [self.drives[r] for r in order]
+        self._changed()
+        self.t_in.select(rows)
+
+    def _drive_edited(self, it: QTableWidgetItem):
+        if it.column() != NODE:
+            return
+        try:
+            k = self.model.index(int(it.text()))
+        except ValueError:
+            k = -1
+        note = "" if k >= 0 else f"The mesh has no node {it.text()}."
+        if k >= 0:
+            self.drives[it.row()].node = k
+            self._valid(self.drives[it.row()])
+        QTimer.singleShot(0, lambda: self._changed(note))       # the cell editor is still open now
+
+    def _force_chosen(self, box: QComboBox):
+        r = next(r for r in range(self.t_in.rowCount()) if self.t_in.cellWidget(r, DIR) is box)
+        d, name, note = self.drives[r], placement.DRIVE_DIRECTIONS[box.currentIndex()], ""
+        if name == "Custom":
+            old = placement.drive_axis(d, self._normals[d.node])
+            text, ok = QInputDialog.getText(self, f"Force of input F{r + 1}", "Global direction x, y, z (any length):",
+                                            text=", ".join(f"{v:.4g}" for v in old))
+            try:
+                v = tuple(float(x) for x in re.split(r"[,;\s]+", text.strip())) if ok else None
+                if v is not None and (len(v) != 3 or not np.isfinite(v).all() or not any(v)):
+                    raise ValueError
+            except ValueError:
+                v, note = None, "The direction needs three numbers, like 0, 1, -1."
+            if v is not None:
+                d.direction, d.vector = name, v
+        elif name.endswith(NORMAL) and not np.linalg.norm(self._normals[d.node]) > 0:
+            note = "There is no surface normal at this node."
+        else:
+            d.direction, d.vector = name, None
+        self._changed(note)
+
+    def _drive_points(self):
+        for r in self.t_in.chosen() or range(len(self.drives)):
+            d = self.drives[r]
+            if placement.drive_point(self.spots, d, self._normals):
+                continue
+            name = d.direction.lstrip("-")
+            s = next((s for s in self.spots if s.node == d.node), None)
+            if s is None:
+                self.spots.append(Spot(d.node, TRIAX if name == "Custom" else name, True))
+            else:                                       # it measures another direction
+                s.direction, s.keep = TRIAX, True
+        self._changed()
+
+    def _fill_drives(self):
+        """Inputs, and how well they excite the modes."""
+        m, t = self.model, self.t_in
+        chosen, n = t.chosen(), len(self.drives)
+        has = m is not None and m.phi is not None
+        e = placement.excitation(m.phi, self._peak, self.drives, self._normals) if has and n else np.zeros((0, 0))
+        t.blockSignals(True)
+        t.setRowCount(n)
+        for r, d in enumerate(self.drives):
+            weak = ""
+            if len(e) and self.target:
+                j = self.target[int(np.argmin(e[r, self.target]))]
+                weak = f"{100 * e[r, j]:.0f} % ({j + 1})"
+            for c, text in ((NUM, f"F{r + 1}"), (NODE, str(m.ids[d.node])), (3, weak)):
+                it = QTableWidgetItem(text)
+                it.setTextAlignment(Qt.AlignCenter)
+                if c != NODE:
+                    it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                t.setItem(r, c, it)
+            box = t.cellWidget(r, DIR)
+            if box is None:
+                box = QComboBox()
+                box.addItems([x.replace("-", "−") for x in placement.DRIVE_DIRECTIONS[:-1]] + ["Custom…"])
+                box.setFocusPolicy(Qt.StrongFocus)
+                box.installEventFilter(t)
+                box.activated.connect(lambda _, b=box: self._force_chosen(b))
+                t.setCellWidget(r, DIR, box)
+            box.setCurrentIndex(placement.DRIVE_DIRECTIONS.index(d.direction))
+            box.setToolTip("Global direction ({:.3f}, {:.3f}, {:.3f})".format(*placement.drive_axis(d, self._normals[d.node])))
+        t.select(chosen)
+        t.blockSignals(False)
+        t.refresh()
+        for k, x in enumerate((self.spots, self.drives)):
+            self.pages.setTabText(k, ("4 · Sensors", "5 · Inputs")[k] + (f" ({len(x)})" if x else ""))
+        self.b_dp.setEnabled(n > 0)
+
+        best = e.max(axis=0) if len(e) else np.zeros(0)
+        q = self.t_modes
+        q.setColumnHidden(2, not len(best))
+        q.blockSignals(True)
+        for r, v in enumerate(best):
+            it = QTableWidgetItem(f"{100 * v:.0f} %")
+            it.setTextAlignment(Qt.AlignCenter)
+            if v < WEAK and r in self.target:
+                it.setForeground(QColor(C.red))
+            q.setItem(r, 2, it)
+        q.blockSignals(False)
+        if not n:
+            text = "Where the shaker or hammer acts. Yellow on the model: an input there excites all modes to measure."
+        elif not len(best) or not self.target:
+            text = ""
+        else:
+            lost = [j for j in self.target if best[j] < WEAK]
+            j = self.target[int(np.argmin(best[self.target]))]
+            text = (f"<span style='color:{C.red}'>Hardly excited: mode{'s' if len(lost) > 1 else ''} "
+                    f"{fe.format_modes(lost)}.</span> Move the input or add one." if lost else
+                    f"<span style='color:{C.ok}'>All modes to measure are excited</span>, mode {j + 1} least "
+                    f"({100 * best[j]:.0f} %).")
+        bare = [f"F{r + 1}" for r, d in enumerate(self.drives) if not placement.drive_point(self.spots, d, self._normals)]
+        if n and len(bare) == n:                        # one drive point is enough for the scaling
+            text += f" <span style='color:{C.orange}'>No sensor at an input.</span>"
+        self.in_note.setText(text)
 
     # ------------------------------------------------------------------ quality
     def _show_quality(self, *_):
@@ -779,6 +1001,7 @@ class PlacementTab(QWidget):
     def _display_changed(self, k: int):
         if k == 1:
             self.b_add.setChecked(False)
+            self.b_add_in.setChecked(False)
             self.t_spots.a_click.setChecked(False)
         self._play()
         self._draw()
@@ -811,14 +1034,18 @@ class PlacementTab(QWidget):
             color = cmap.map(mag / (mag.max() or 1), mode="float")
             v.text = f"FE mode {j + 1} · {abs(m.freqs[j]):.2f} Hz" + ("" if j in self.target else " · not a mode to measure")
         elif self.benefit.isChecked() and self._phi is not None:
-            g = placement.gain(self._phi, placement.rows(self._phi, self.spots, self._normals), self._direction(),
-                               self._normals)
+            if self.pages.currentIndex() == 1:
+                g, v.text = self._input_map()
+            else:
+                g = placement.gain(self._phi, placement.rows(self._phi, self.spots, self._normals), self._direction(),
+                                   self._normals)
+                v.text = "Yellow: one more sensor adds most"
             color = cmap.map(g, mode="float")
             ok = np.zeros(len(points), bool)
             ok[self._candidates()] = True
             color[~ok, :3] = QColor(C.gray).getRgbF()[:3]
-            v.text = "Yellow: one more sensor adds most · grey: no sensor possible" if not ok[m.on_surface].all() else \
-                "Yellow: one more sensor adds most"
+            if not ok[m.on_surface].all():
+                v.text += " · grey: not possible"
         base = np.array(QColor("#59616a" if C.dark else "#c3ccd4").getRgbF())
         edge = QColor("#15171a" if C.dark else "#3b4652")
         for name, kind, idx in (("surface", TRIANGLES, m.surface.tris), ("edges", LINES, m.surface.edges),
@@ -841,12 +1068,26 @@ class PlacementTab(QWidget):
                     move += [disp[s.node]] * 2 if disp is not None else []
             v.set_layer("directions", LINES, np.array(sticks), C.red, np.array(move) if move else None, size=3.0, pull=8e-4)
             v.labels = [(points[n], None if d is None else d[r], str(r + 1), "red") for r, n in enumerate(at)]
+        if self.drives:
+            at = np.array([d.node for d in self.drives])
+            seg = np.concatenate([arrow(points[d.node], placement.drive_axis(d, self._normals[d.node]),
+                                        self._normals[d.node], 0.16 * size) for d in self.drives])
+            move = None if disp is None else np.repeat(disp[at], 10, axis=0)
+            v.set_layer("forces", LINES, seg, C.blue, move, size=4.0, pull=1.2e-3)
+            chosen = self.t_in.chosen() if self.pages.currentIndex() == 1 else ()
+            col = np.array([QColor(C.red if r in chosen else C.blue).getRgbF() for r in range(len(at))])
+            v.set_layer("inputs", POINTS, points[at], col, None if disp is None else disp[at], size=10, pull=1.4e-3)
+            v.labels = list(v.labels) + [(arrow_label(points[n], seg[10 * r:]), None if disp is None else disp[n], f"F{r + 1}", "blue")
+                                         for r, n in enumerate(at)]
         self._pick = np.flatnonzero(m.on_surface) if m.on_surface.any() else np.arange(len(points))
         if not mode and m.phi is not None:
             new = np.full(len(points), -1)
             new[self._pick] = np.arange(len(self._pick))
             v.pick_points, v.pick_tris = points[self._pick], new[m.surface.tris]
-            v.handles = points[[s.node for s in self.spots]] if self.spots else np.zeros((0, 3))
+            nodes = [s.node for s in self.spots] + [d.node for d in self.drives]
+            v.handles = points[nodes] if nodes else np.zeros((0, 3))
+            if self.b_add_in.isChecked():
+                v.text = "Click where the shaker or hammer acts · drag an input to move it"
             if self.b_add.isChecked():
                 v.text = "Click on the model to add a sensor · drag a sensor to move it"
         ordering = not mode and self.t_spots.a_click.isChecked()
@@ -855,8 +1096,26 @@ class PlacementTab(QWidget):
             v.text = (f"Click sensor number {self.t_spots.clicked_count + 1} · Backspace: undo · "
                       "Esc or right-click: finish")
         v.drawing = ordering
-        v.setCursor(Qt.CrossCursor if self.b_add.isChecked() or ordering else Qt.OpenHandCursor)
+        v.setCursor(Qt.CrossCursor if self.b_add.isChecked() or self.b_add_in.isChecked() or ordering else Qt.OpenHandCursor)
         v.update()
+
+    def _input_map(self):
+        """Colours of the Inputs page: a further input, or another place for the selected one."""
+        rows = self.t_in.chosen()
+        one = self.drives[rows[0]] if len(rows) == 1 else Drive(0, "-Normal" if len(self.model.surface.tris) else "Z")
+        rest = [d for r, d in enumerate(self.drives) if len(rows) != 1 or r != rows[0]]
+        there = placement.excitation(self.model.phi, self._peak, rest, self._normals)[:, self.target] if rest else \
+            np.zeros((0, 0))
+        g = placement.drive_map(self.model.phi[self.target], self._peak[self.target], one, there, self._normals)
+        what = f"input F{rows[0] + 1}" if len(rows) == 1 else "one more input" if rest else "an input"
+        name = one.direction.replace("-", "−")
+        if not rest:
+            return g / (g.max() or 1), f"Yellow: {what} there ({name}) excites all modes to measure"
+        low = float(there.max(axis=0).min())            # the weakest mode without it
+        if g.max() - low < 0.02:
+            return 0 * g, f"The other input{'s excite' if len(rest) > 1 else ' excites'} the modes as well without " \
+                          f"{what} ({name})"
+        return (g - low).clip(0) / (g.max() - low), f"Yellow: {what} there ({name}) helps the weakest mode most"
 
     # ------------------------------------------------------------------ results
     def _use(self):
@@ -864,20 +1123,80 @@ class PlacementTab(QWidget):
         if placed and QMessageBox.question(self, "Use in tab 6", f"Replace the {placed} sensors placed in tab 6 with these "
                                            f"{len(self.spots)}?") != QMessageBox.Yes:
             return
-        self.shapes.take_sensors(self.sensors())
+        self.shapes.take_list(self.entries(), clear=True)
         self.show_shapes.emit()
 
-    def sensors(self) -> List[fe.Sensor]:
-        """For the Mode Shapes tab: node numbers 1, 2, ... A sensor along the normal is labelled X there."""
-        return [fe.Sensor(r + 1, int(self.model.ids[s.node]), frame=fe.NORMAL_X if s.direction == NORMAL else fe.GLOBAL)
-                for r, s in enumerate(self.spots)]
+    def entries(self) -> List[nodelist.Entry]:
+        """The sensors and inputs as a list for tab 6 or for a file."""
+        def entry(kind, k, s, vector):
+            return nodelist.Entry(kind, k + 1, int(self.model.ids[s.node]), tuple(self.model.points[s.node].tolist()),
+                                  s.direction, None if vector is None else tuple((np.asarray(vector) + 0.0).tolist()))
+        return [entry(nodelist.SENSOR, k, s, None if s.direction == TRIAX else
+                      placement.axes(s.direction, self._normals[s.node])[0]) for k, s in enumerate(self.spots)] + \
+            [entry(nodelist.INPUT, k, d, placement.drive_axis(d, self._normals[d.node])) for k, d in enumerate(self.drives)]
 
     def _save(self):
         base = os.path.splitext(self.model.path)[0]
-        p, _ = QFileDialog.getSaveFileName(self, "Save sensor list", base + "_sensors.csv", "CSV (*.csv)")
+        p, _ = QFileDialog.getSaveFileName(self, "Save list", base + "_nodes.csv", "CSV (*.csv)")
         if p:
             try:
-                placement.save_csv(p if p.lower().endswith(".csv") else p + ".csv", self.spots, self.model.points,
-                                   self.model.ids, self._normals)
+                nodelist.save(p if p.lower().endswith(".csv") else p + ".csv", self.entries())
             except OSError as e:
                 QMessageBox.warning(self, "Save", f"Not saved: {e}")
+
+    def _browse_list(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Load list", os.path.dirname(self.model.path), LIST_FILTER)
+        if p:
+            self.load_list(p)
+
+    def load_list(self, path: str):
+        """Sensors and inputs from a file. They replace the ones here; Undo brings those back."""
+        m = self.model
+        if m is None or m.phi is None:
+            QMessageBox.information(self, "Load list", "Open an FE result with mode shapes first.")
+            return
+        try:
+            found = nodelist.load(path)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Load list", f"{os.path.basename(path)} could not be read.\n\n{e}")
+            return
+        spots, drives, lost, twice, moved = [], [], 0, 0, 0.0
+        for e in found:
+            k, d = nodelist.locate(e, m)
+            if k < 0:
+                lost += 1
+                continue
+            moved = max(moved, d)
+            normal = np.linalg.norm(self._normals[k]) > 0
+            if e.kind == nodelist.INPUT:
+                name = e.direction if e.direction in placement.DRIVE_DIRECTIONS else "Custom" if e.vector else "-Normal"
+                if name == "Custom" and not (e.vector and any(e.vector)) or name.endswith(NORMAL) and not normal:
+                    name = "-Normal"
+                drives.append(Drive(k, name, e.vector if name == "Custom" else None))
+                self._valid(drives[-1])
+            elif any(s.node == k for s in spots):
+                twice += 1
+            else:
+                name = e.direction.lstrip("-")
+                if name not in placement.DIRECTIONS:    # from tab 6, or no direction in the list
+                    d = self._direction()
+                    name = NORMAL if e.local_axes.startswith("Normal") else TRIAX if e.local_axes or e.vector or \
+                        d == placement.BEST else d
+                spots.append(Spot(k, name if name != NORMAL or normal else TRIAX, True))
+        if not spots and not drives:
+            QMessageBox.warning(self, "Load list", "None of these nodes is in this FE model.")
+            return
+        for t in (self.t_spots, self.t_in):
+            t.clearSelection()
+        self.t_spots.a_click.setChecked(False)
+        if spots:
+            self.spots = spots
+            self.count.setValue(max(self.count.value(), len(spots)))
+        if drives:
+            self.drives = drives
+        self.display.button(0).setChecked(True)
+        self._play()
+        note = [f"{lost} node(s) of the list are not in this FE model."] * (lost > 0) + \
+            [f"{twice} sensor(s) would share a node and were left out."] * (twice > 0) + \
+            [f"Moved to the nearest FE node, by up to {moved:.3g}."] * (moved > 1e-3 * m.size)
+        self._changed(note=" ".join(note))

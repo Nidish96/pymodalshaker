@@ -71,6 +71,22 @@ def available() -> bool:
     return QOpenGLContext().create()
 
 
+def arrow(p: np.ndarray, d: np.ndarray, normal, length: float) -> np.ndarray:
+    """Line segments (10, 3) of a force d at p. It points at p, or away from it if it pulls on the surface: the
+    arrow stays outside the part."""
+    side = np.cross(d, np.eye(3)[int(np.argmin(np.abs(d)))])
+    side = side / (np.linalg.norm(side) or 1)
+    tip = p + length * d if normal is not None and d @ normal > 0.01 else p
+    head = [q for s in (side, -side, np.cross(d, side), -np.cross(d, side))
+            for q in (tip, tip - 0.3 * length * d + 0.12 * length * s)]
+    return np.array([tip - length * d, tip] + head)
+
+
+def arrow_label(p: np.ndarray, segments: np.ndarray) -> np.ndarray:
+    """The end of an arrow() that is not at p."""
+    return max(segments[:2], key=lambda q: float(np.linalg.norm(q - p)))
+
+
 class View3D(QWidget):
     clicked = Signal(int)                       # index of the pick point next to the cursor
     grabbed = Signal(int)                       # a handle was pressed; dragging it then moves it

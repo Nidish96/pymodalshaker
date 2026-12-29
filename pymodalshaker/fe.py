@@ -714,6 +714,47 @@ def format_chains(chains: Sequence[Sequence[int]]) -> str:
     return ", ".join("-".join(map(str, c)) for c in chains)
 
 
+def parse_inputs(text: str) -> List[Tuple[int, object]]:
+    """'1-X, 5(0, 0, -1)' -> [(1, "-X"), (5, (0.0, 0.0, -1.0))]: test node with a local axis or a global vector."""
+    out, rest = [], text.replace("−", "-").replace("–", "-").strip()
+    while rest:
+        g = re.match(r"(\d+)\s*(?:([+-]?)\s*([XYZxyz])|\(([^)]*)\))\s*(?:[,;\n]\s*|$)", rest)
+        v = None
+        if g and g[4] is not None:
+            try:
+                v = tuple(float(x) for x in re.split(r"[,;\s]+", g[4].strip()))
+            except ValueError:
+                g = None
+            if g and (len(v) != 3 or not np.isfinite(v).all() or not any(v)):
+                g = None
+        if not g:
+            raise ValueError(f"Input '{rest[:30]}': write the node and the direction, like 1-X or 5(0, 0, -1).")
+        out.append((int(g[1]), v or (g[2] or "+") + g[3].upper()))
+        rest = rest[g.end():]
+    return out
+
+
+def format_inputs(inputs: Sequence[Tuple[int, object]]) -> str:
+    return ", ".join(f"{n}{d}" if isinstance(d, str) else f"{n}({', '.join(f'{x:.4g}' for x in d)})" for n, d in inputs)
+
+
+def input_axis(d, axes: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """Global unit vector of an input of parse_inputs; None if the node has no axes."""
+    if isinstance(d, str):
+        return None if axes is None else (-1 if d[0] == "-" else 1) * axes[AXES.index(d[1])]
+    return np.array(d) / np.linalg.norm(d)
+
+
+def name_input(v: np.ndarray, axes: Optional[np.ndarray]):
+    """The local axis along the global vector v, or the vector."""
+    if axes is not None:
+        c = axes @ v
+        k = int(np.argmax(np.abs(c)))
+        if abs(c[k]) > 0.9999:
+            return ("-" if c[k] < 0 else "+") + AXES[k]
+    return tuple(round(float(x), 6) + 0.0 for x in v)
+
+
 def cut(chains: Sequence[Sequence[int]], a: int, b: int) -> Optional[List[List[int]]]:
     """The chains without the line a-b; None if there is no such line."""
     out, found = [], False

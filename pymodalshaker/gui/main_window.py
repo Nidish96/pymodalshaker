@@ -10,6 +10,7 @@ import os
 import time
 import traceback
 from collections import deque
+from typing import Optional
 
 from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QAction, QKeySequence, QPalette

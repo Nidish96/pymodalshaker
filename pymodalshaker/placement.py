@@ -20,7 +20,7 @@ terms in the AutoMAC of Φ_s. Methods:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -296,13 +296,55 @@ def estimate(points: np.ndarray, normals: np.ndarray, phi: np.ndarray, freqs: np
     return Plan(spots[:count], counts, np.array([x.worst for x in q]), np.array([x.cond for x in q]), note)
 
 
-def save_csv(path: str, spots: Sequence[Spot], points: np.ndarray, ids: np.ndarray, normals: np.ndarray) -> None:
-    """One row per measured direction."""
-    import csv
-    with open(path, "w", newline="", encoding="utf-8") as fh:
-        wr = csv.writer(fh)
-        wr.writerow(["sensor", "fe_node", "x", "y", "z", "direction", "dir_x", "dir_y", "dir_z"])
-        for k, s in enumerate(spots):
-            for a, v in enumerate(axes(s.direction, normals[s.node])):
-                name = "outward normal" if s.direction == NORMAL else "XYZ"[a] if s.direction == TRIAX else s.direction
-                wr.writerow([k + 1, int(ids[s.node]), *(f"{x:.8g}" for x in points[s.node]), name, *(f"{x:.6f}" for x in v)])
+# ============================================================================= inputs
+DRIVE_DIRECTIONS = ("-Normal", "Normal", "X", "-X", "Y", "-Y", "Z", "-Z", "Custom")
+WEAK = 0.1                              # an input below this part of the best place hardly excites a mode
+
+
+@dataclass
+class Drive:
+    """An input: shaker or hammer."""
+    node: int                           # position in the FE model
+    direction: str = "-Normal"          # of the force; -Normal: into the part
+    vector: Optional[Tuple[float, float, float]] = None         # for Custom
+
+
+def drive_axis(d: Drive, normal: np.ndarray) -> np.ndarray:
+    """Global unit vector of the force; zeros without a surface normal."""
+    name = d.direction.lstrip("-")
+    v = np.asarray(d.vector if name == "Custom" else normal if name == NORMAL else np.eye(3)["XYZ".index(name)], float)
+    n = np.linalg.norm(v)
+    return (-1 if d.direction.startswith("-") else 1) * v / n if n > 0 else np.zeros(3)
+
+
+def peaks(phi: np.ndarray, use: np.ndarray) -> np.ndarray:
+    """Largest motion of every mode on the nodes `use`."""
+    p = np.sqrt(np.max(np.sum(phi[:, use] ** 2, axis=2), axis=1))
+    return np.where(p > 0, p, 1.0)
+
+
+def excitation(phi: np.ndarray, peak: np.ndarray, drives: Sequence[Drive], normals: np.ndarray) -> np.ndarray:
+    """(n_drives, n_modes) 0…1: motion of the mode at the input along the force, relative to its largest motion
+    anywhere. The modal force is proportional to it."""
+    if not drives:
+        return np.zeros((0, len(phi)))
+    return np.array([np.abs(phi[:, d.node] @ drive_axis(d, normals[d.node])) / peak for d in drives])
+
+
+def drive_map(phi: np.ndarray, peak: np.ndarray, direction: Drive, others: np.ndarray, normals: np.ndarray) -> np.ndarray:
+    """For an input in this direction at every node: how well the weakest mode is excited, 0…1, together with
+    the other inputs (their excitation())."""
+    if direction.direction.endswith(NORMAL):
+        v = np.abs(np.einsum("mnd,nd->mn", phi, normals))
+    else:
+        v = np.abs(phi @ drive_axis(direction, np.zeros(3)))
+    v = v / peak[:, None]
+    if len(others):
+        v = np.maximum(v, others.max(axis=0)[:, None])
+    return v.min(axis=0)
+
+
+def drive_point(spots: Sequence[Spot], d: Drive, normals: np.ndarray) -> bool:
+    """Is there a sensor at the input that measures along the force?"""
+    a = drive_axis(d, normals[d.node])
+    return any(s.node == d.node and np.linalg.norm(axes(s.direction, normals[s.node]) @ a) > 0.99 for s in spots)
