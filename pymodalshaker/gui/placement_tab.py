@@ -26,7 +26,7 @@ from ..placement import NORMAL, TRIAX, WEAK, Drive, Spot
 from . import view3d
 from .colors import C
 from .modal_fit import _Cancelled, _FillButton, _Job
-from .sensor_table import History, SensorTable
+from .sensor_table import History, SensorTable, keep_scroll
 from .view3d import LINES, POINTS, TRIANGLES, View3D, arrow, arrow_label
 
 LIST_FILTER = "Node list (*.csv *.txt);;All files (*)"
@@ -495,6 +495,7 @@ class PlacementTab(QWidget):
         row = t.currentRow()
         t.blockSignals(True)
         n = len(m.freqs) if m is not None and m.phi is not None else 0
+        fresh = t.rowCount() != n
         t.setRowCount(n)
         for r in range(n):
             for c, text in enumerate((str(r + 1), f"{abs(m.freqs[r]):.2f}")):
@@ -505,10 +506,13 @@ class PlacementTab(QWidget):
                     it.setCheckState(Qt.Checked if r in self.target else Qt.Unchecked)
                 t.setItem(r, c, it)
         if n:
-            row = row if 0 <= row < n else (self.target or [0])[0]
-            t.setCurrentCell(row, 1)
-            t.selectRow(row)
-            t.scrollToItem(t.item(row, 0))
+            if fresh or not 0 <= row < n:
+                row = (self.target or [0])[0]
+                t.selectRow(row)
+                t.scrollToItem(t.item(row, 0))
+            else:
+                with keep_scroll(t):
+                    t.selectRow(row)
         t.blockSignals(False)
         self.e_modes.setText(fe.format_modes(self.target))
         self._phi = None
@@ -683,7 +687,8 @@ class PlacementTab(QWidget):
                 box.activated.connect(lambda _, b=box: self._direction_chosen(b))
                 t.setCellWidget(r, DIR, box)
             box.setCurrentText(s.direction)
-        t.select(chosen)
+        with keep_scroll(t):
+            t.select(chosen)
         t.blockSignals(False)
         t.refresh()
         n = int(self.excluded.sum())
@@ -904,7 +909,8 @@ class PlacementTab(QWidget):
                 t.setCellWidget(r, DIR, box)
             box.setCurrentIndex(placement.DRIVE_DIRECTIONS.index(d.direction))
             box.setToolTip("Global direction ({:.3f}, {:.3f}, {:.3f})".format(*placement.drive_axis(d, self._normals[d.node])))
-        t.select(chosen)
+        with keep_scroll(t):
+            t.select(chosen)
         t.blockSignals(False)
         t.refresh()
         for k, x in enumerate((self.spots, self.drives)):

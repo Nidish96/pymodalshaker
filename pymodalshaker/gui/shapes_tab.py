@@ -27,7 +27,7 @@ from .. import fe, modal, nodelist
 from . import view3d
 from .colors import C
 from .modal_fit import _Cancelled, _FillButton, _Job
-from .sensor_table import History, SensorTable
+from .sensor_table import History, SensorTable, keep_scroll
 from .view3d import LINES, POINTS, TRIANGLES, View3D, arrow, arrow_label
 
 NODE, FE, AXES, FLIP, X = 0, 1, 2, 3, 4                         # columns of the sensor table
@@ -1434,8 +1434,9 @@ class ModeShapesTab(QWidget):
                         it.setCheckState(Qt.Checked if r in tick else Qt.Unchecked)
                     table.setItem(r, c, it)
             if count:
-                table.setCurrentCell(row, 1)
-                table.selectRow(row)
+                with keep_scroll(table):
+                    table.setCurrentCell(row, 1)
+                    table.selectRow(row)
             table.blockSignals(False)
 
         def test_row(r):

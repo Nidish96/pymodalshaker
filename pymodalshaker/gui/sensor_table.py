@@ -7,6 +7,7 @@ order and deleted. It only says what is wanted; the tab changes its sensors and 
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Callable, List, Optional, Sequence
 
 import numpy as np
@@ -17,6 +18,15 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBox
 
 from .. import fe
 from .colors import C
+
+
+@contextmanager
+def keep_scroll(table: QTableWidget):
+    """Filling a table again must not move what the user looks at."""
+    bar = table.verticalScrollBar()
+    at = bar.value()
+    yield
+    bar.setValue(at)
 
 
 class History:
