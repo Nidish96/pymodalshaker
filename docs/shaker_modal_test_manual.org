@@ -822,6 +822,8 @@ FRFs/ keep the measured direction and the measured data.
    FRFs, labels, band and settings, so you can pick, remove and refine further. If the FRFs were moved, the program
    asks for them.
 
+The button *Tips/Tricks* opens a small window with good practice for modal fitting. It can stay open while you work.
+
 Picked modes are kept when the band moves, so a wide range can be fitted band by band. Modes inside the
 current band are fitted over it, the others over the band they were picked in; overlapping bands are
 merged, and separate bands are fitted independently.

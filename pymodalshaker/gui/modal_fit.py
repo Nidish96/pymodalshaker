@@ -17,7 +17,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
                                QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton,
                                QVBoxLayout, QWidget)
@@ -31,6 +31,27 @@ from .plots import export_dialog
 AXIS_W, RIGHT_W = 66, 46              # equal axis widths keep the x axes of all plots aligned
 FILL_REST = "#6f7f78"                 # the part of the button that is not filled yet
 PICK_RADIUS = 14                      # px: how close a click has to be to a pole
+TIPS = """<style>p { margin: 0 0 7px 0 }</style>
+<p><b>1 · Check the data first.</b> Fit only where the coherence is good. A peak at 50/60 Hz or a multiple may be mains
+hum.</p>
+<p><b>2 · Strongest mode first.</b> Fit the highest CMIF peak, then the next highest, and so on. After each pick the red
+dashed curve should move closer to the measured one; where it still misses, a mode is missing.</p>
+<p><b>3 · Small bands.</b> A few modes at a time, with the band limits in the valleys, never on a peak. Picked modes stay
+when you move the band.</p>
+<p><b>4 · Pick from straight columns.</b> A real mode is a vertical column of green circles. Pick where the column has just
+settled, not at the very top: high orders also fit noise. No column? Raise the maximum order or narrow the band.</p>
+<p><b>5 · Close modes.</b> With several references, two CMIF curves peaking together mean two modes. Zoom in with
+Shift+drag and look for two columns side by side.</p>
+<p><b>6 · Doubtful mode?</b> Try a second method. A mode that both find, with similar damping, is most likely real.</p>
+<p><b>7 · Look at several responses</b> (◀ ▶), not only the best one. The valleys between the peaks should match
+too.</p>
+<p><b>8 · Keep both residuals on.</b> They stand for the modes outside the band.</p>
+<p><b>9 · Watch the MPC.</b> With light damping it should be close to 1. A low value points to noise, a poor pole or a close
+mode that was missed.</p>
+<p><b>10 · Refine last,</b> once every visible mode in the band is picked. If a mode then moves a lot, one is probably
+missing: unrefine and look again.</p>
+<p><b>11 · Damping needs resolution.</b> A peak is about 2·ζ·f wide (1 % at 100 Hz: 2 Hz). With fewer than about 5
+frequency lines across it, measure again with longer blocks.</p>"""
 TYPES = {"Auto (from units)": None, "Acceleration": 2, "Velocity": 1, "Displacement": 0}
 
 
@@ -164,6 +185,7 @@ class ModalFitTab(QWidget):
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(2)         # one pole fit and one refinement
         self._ref_job: Optional[_Job] = None
+        self._tips: Optional[QDialog] = None
         self._timer = QTimer(self, singleShot=True, interval=150)
         self._timer.timeout.connect(self._start_job)
 
@@ -216,7 +238,30 @@ class ModalFitTab(QWidget):
         self.b_labels.setToolTip("Change names, node IDs and directions of the responses and references")
         self.b_labels.clicked.connect(self._edit_labels)
         h.addWidget(self.b_labels)
+        self.b_tips = QPushButton("Tips/Tricks")
+        self.b_tips.setCheckable(True)
+        self.b_tips.setToolTip("Good practice for modal fitting. The window can stay open while you work.")
+        self.b_tips.toggled.connect(self._show_tips)
+        h.addWidget(self.b_tips)
         return h
+
+    def hideEvent(self, ev):
+        super().hideEvent(ev)
+        if not ev.spontaneous():                            # another tab, or the program closes (not minimised)
+            self.b_tips.setChecked(False)
+
+    def _show_tips(self, on: bool):
+        if self._tips is None:
+            self._tips = d = QDialog(self)
+            d.setWindowTitle("Tips for modal fitting")
+            text = QLabel(TIPS, wordWrap=True)
+            text.setFixedWidth(430)
+            QVBoxLayout(d).addWidget(text)
+            d.finished.connect(lambda: self.b_tips.setChecked(False))
+            d.adjustSize()
+            at = self.b_tips.mapToGlobal(self.b_tips.rect().bottomRight())
+            d.move(at.x() - d.width(), at.y() + 6)
+        self._tips.setVisible(on)
 
     def _spin(self, lo, hi, val, step=1.0, dec=None, suffix="", tip="", slot=None):
         s = QSpinBox() if dec is None else QDoubleSpinBox(decimals=dec)
