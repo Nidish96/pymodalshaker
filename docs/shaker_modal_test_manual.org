@@ -84,8 +84,8 @@ It offers four *excitation suites*:
 | Harmonic           | One base frequency with a list of harmonics (amplitude and phase each), fixed or controlled with a quasi-Newton (Broyden) controller | Time data only (TDMS), control log                                                 |
 | Phase Quadrature   | For each drive level the frequency is tracked to phase quadrature (or to maximum abs(H1), reference-free)              | Amplitude-dependent resonance (backbone), H1 at resonance, harmonics, time data    |
 
-** The four tabs
-The window has four tabs that follow the order of a test:
+** The six tabs
+The window has six tabs that follow the order of a test:
 1. *Channel Setup* --- one row per sensor (Section [[*Channel Setup]]).
 2. *Output Setup* --- the drive channel, the suite and its settings, block size and sampling rate,
    external trigger (Section [[*Output Setup: common settings]] and the suite chapters).
@@ -93,6 +93,10 @@ The window has four tabs that follow the order of a test:
    (Section [[*Measurement tab: common elements]]).
 4. *Data Viewer* --- open saved runs, look at FRFs, time data, harmonics, resonance curves, compare
    runs and re-process (Section [[*Data Viewer]]).
+5. *Modal Fitting* --- natural frequencies, damping and mode shapes from the FRFs of a run
+   (Section [[*Modal Fitting]]).
+6. *Mode Shapes* --- the shapes on the structure, and their expansion on an FE mesh
+   (Section [[*Mode Shapes and SEREP]]).
 
 The suite is chosen *only* on the Output Setup tab. The Measurement tab and the Data Viewer then
 show only what applies to that suite.
@@ -100,7 +104,7 @@ show only what applies to that suite.
 * Installation and start-up
 ** Requirements
 - Python 3.10 or newer. Installing with pip pulls in PySide6, pyqtgraph, numpy, scipy, nidaqmx,
-  npTDMS and pyuff.
+  npTDMS, pyuff and h5py.
 - The *NI-DAQmx driver* from ni.com for hardware use. Without the driver the program still runs, in
   simulation mode.
 - Tested on Ubuntu (Wayland and X11) and on Windows.
@@ -753,6 +757,162 @@ are drawn as lines, stepped-sine runs with markers at their frequencies, and pha
 squares joined in level order --- so the frequency vs |H1| of a phase-quadrature backbone can be
 compared directly with a stepped-sine or random FRF. Harmonic runs (no FRF) are not offered.
 
+* Modal Fitting
+#+CAPTION: Modal Fitting: band and stabilization diagram on the CMIF (top), measured and synthesized FRF (bottom), fit settings, picked modes and the shape of the selected mode (left).
+#+NAME: fig:modal
+#+ATTR_LATEX: :width \textwidth :placement [H]
+[[file:images/28_modal_fitting.png]]
+
+This tab ([[fig:modal]]) extracts natural frequencies, damping ratios and mode shapes from measured FRFs.
+Only *random* and *stepped-sine* runs are listed, because the other suites have no FRFs. *UFF file…*
+opens the FRFs (dataset 58) of any UFF file, from a single FRF to several references; you can also drop
+the file on the tab or paste its path. If the file does not say whether the responses are acceleration,
+velocity or displacement, the tab asks you to set /FRF type/.
+
+** Labels
+*Labels…* changes the names, node IDs and directions of the responses and references. Type them, paste a
+column of node IDs (Ctrl+V), or number the selected responses (or all) from a first node with a step;
+references at a renumbered node follow it. The dialog shows which references have a drive point. The poles
+and picked modes are kept, the shapes are scaled anew, and saved modes carry the new labels. The labels
+hold until the app closes and the original files are never changed: use /Save relabelled FRFs…/ to keep
+them in a new UFF file (dataset 58).
+
+** Negative directions
+A sensor at 1-X measures the motion at 1+X with the opposite sign. The tab therefore multiplies motions and
+forces measured along a negative axis by -1: the FRF plots, the shapes and the saved modes are along the
+positive axes, and the lists show, for example, /A1 (1+X, measured -X)/. A sensor at 1-X and an input at
+1+X are a valid drive point. Strain, pressure and voltage keep their sign. /Labels/ and /Save relabelled
+FRFs/ keep the measured direction and the measured data.
+
+** Steps
+1. Choose the run, the estimator (H1/H2/Hv) and the responses to use. By default the largest group of
+   responses with the same units is ticked.
+2. Choose the indicator function: *CMIF* and *QMIF* peak at modes, *MMIF* and *NMIF* dip towards 0.
+3. Drag the two vertical lines to the band to fit, or type the limits. Dragging elsewhere pans, the wheel
+   zooms. For closely spaced modes, *Shift+drag* zooms to a range, and /Zoom: Mode/ (or a double-click in
+   the table) zooms to the selected mode. Only the view changes, never the band or the poles;
+   /Zoom: Band/ goes back.
+4. Choose the fit method, the maximum order and its step, and switch on *Stabilization diagram*. It is
+   drawn on the same plot (right axis: model order) and follows every change of band and settings. The button
+   fills from left to right while the poles are computed.
+5. Click a pole to pick it; click it again to remove it (or use /Remove/). The synthesized FRFs, the fit
+   quality and the table (f, ζ, modal phase collinearity MPC) are updated after every click.
+6. If needed, *Refine* adjusts the frequency and damping of all picked modes together, so that the
+   synthesized FRFs match the measured ones best (nonlinear least squares). Pick every visible mode in the
+   band first, because a missing mode distorts its neighbours. It runs in the
+   background, the button shows the progress, and a second click stops it. Refined modes carry a * in the /Order/
+   column; *Unrefine* goes back.
+7. *Save modes…* writes the result. *Open modes…* (or dropping the =.json= on the tab) brings it back later with its
+   FRFs, labels, band and settings, so you can pick, remove and refine further. If the FRFs were moved, the program
+   asks for them.
+
+Picked modes are kept when the band moves, so a wide range can be fitted band by band. Modes inside the
+current band are fitted over it, the others over the band they were picked in; overlapping bands are
+merged, and separate bands are fitted independently.
+
+** Methods
+No method is best for all data. If two of them agree on a mode, it is most likely real.
+- *PolyMAX (polyreference LSCF)*: clean diagrams and the usual first choice. Its damping tends low when
+  the FRFs are noisy.
+- *RFP (rational fraction polynomial)*: a denominator D common to all FRFs, solved in one step. It is fast,
+  but it minimises the FRF error multiplied by |D(jω)|, which grows with a high power of the frequency.
+  The high frequencies dominate, and low or weakly excited modes can be missed in wide bands.
+- *IRFP (iterative RFP, reweighted)*: RFP repeated up to 10 times, each time divided by the |D(jω)| of the
+  previous pass (Sanathanan-Koerner iteration), so that every frequency counts by its actual FRF error. The
+  better choice for wide bands and noisy data, but slower.
+- *LSCE / PTD (time domain)*: linear prediction of the impulse responses. For clean data and few modes;
+  the most sensitive to noise.
+- *ERA (time domain, state space)*: eigensystem realization from the impulse responses. Strong for weakly
+  excited and close modes in noise.
+- *Subspace (frequency domain)*: a state-space model directly from the FRFs. Similar to ERA, but works with
+  any frequency spacing. LSCE/PTD and ERA need evenly spaced lines, so they cannot use a logarithmic
+  stepped sine.
+- A pole is *stable* (green circle) if its frequency and damping changed by less than the limits under
+  /Stable if/ since the next lower order, and *frequency stable* (triangle) if only the frequency did.
+- *Shapes*: complex modes or real (normal) modes. The residuals represent the modes below (/low/) and
+  above (/high/) the band.
+- *FRF type* tells acceleration, velocity and displacement apart; /Auto/ reads it from the units.
+
+** Saved files (modal fitting)
+| File          | Content                                                                                      |
+|---------------+----------------------------------------------------------------------------------------------|
+| =<name>.json= | everything: source, settings, frequencies, damping, orders, MPC and complex shapes            |
+| =<name>.csv=  | one row per mode and point                                                                   |
+| =<name>.uff=  | mode shapes as dataset 55 (motion responses, global X/Y/Z per node)                          |
+
+If =<name>.uff= already holds measured FRFs, it is kept and the shapes go to =<name>_modes.uff=.
+
+With a response at the node and axis of the reference (*drive point*), the shapes are mass-normalised in
+SI units (1/√kg). Without one the largest component is 1, and the tab says so.
+
+*Roving hammer.* With more references than responses, for example 2 fixed sensors and 8 excited points, the
+shapes cover the excited points (by reciprocity), plus sensors at points that were not excited. All drive
+points together give the scaling.
+
+*Messages about the drive point.* /Opposite signs/: the measured signs contradict the labels, usually because
+the hammer pushed towards the negative axis but is labelled positive (or the reverse). The sign is corrected
+for the scaling; correct the direction under /Labels…/ to remove the message. /Phase more than 45° off/: the
+mass normalisation of these modes is uncertain; look for noise, a mode that hardly moves at the drive point,
+or a wrong /FRF type/.
+
+The algorithms follow SDynPy (Sandia National Laboratories, GPL v3).
+
+* Mode Shapes and SEREP
+#+CAPTION: Mode Shapes: FE file and sensors (top left), test modes and FE modes of the basis (bottom left), measured motion over the expanded shape (centre), MAC between expanded shapes and FE modes (right).
+#+NAME: fig:shapes
+#+ATTR_LATEX: :width \textwidth
+[[file:images/29_mode_shapes.png]]
+
+The tab uses the modes picked on the Modal Fitting tab and follows every change there. /More → Open saved modes…/
+takes a saved modal model (=.json=) instead.
+
+** FE model
+/Open FE result…/ reads a MED file (=.rmed=, =.med=) of Code_Aster / Salome-Meca: mesh, node and element groups,
+and the displacement field with one step per mode. If a solid mesh has inner nodes, the program asks whether to
+import only its surface; that is enough for the shapes and the expansion. If mesh and modes are in two files, open
+the mesh and then use /More → Add FE modes from another file…/.
+
+** Sensors
+- *Place on the mesh*: /Click on model/, then click the nodes in the order of the test; a click on a sensor takes
+  it off. /Add/ places all nodes of a group, or typed FE node numbers. Typed coordinates move a sensor to the
+  nearest node.
+- *Numbers*: groups come in the order of the FE numbers, which is rarely that of the test. Select node 1 and use
+  /Edit → Number around Z/ (or X, Y), and /Reverse numbering/ if the test went the other way round. Typing a number
+  that is taken swaps the two sensors.
+- *Local axes*: with /Normal = X/ the outward surface normal is the local X axis of the sensor. A channel labelled
+  1+X then measured along the normal of node 1, 1-X against it. The local Z is the direction in the surface closest
+  to the global Z, and Y completes the right-handed system. (With /Normal = Z/ the local Y is closest to the global
+  Y.) /Global axes/ and /Custom…/ do not need a surface.
+- *Outward*: away from the material for solids, away from the centre of the part for shells. /Flip/ turns single
+  normals; /More → Shell normals as in the mesh/ uses the orientation of the elements.
+- *Tracelines*: switch on /Draw/ next to /Lines/ and click the test nodes one after the other. Click the last node
+  again, right-click or press Esc to end a line; clicking its first node closes the loop. Backspace takes the last
+  node back, and drawing over an existing line removes it. The lines are also written as text (1-2-3-1, 5-6), which
+  you can edit. /Loop/ connects all nodes in the order of their numbers. The lines move with every shape and are
+  saved with the geometry.
+- *Without an FE model*: type the coordinates or paste rows with node, x, y, z. /Lines/ and /Faces/ connect the
+  nodes; faces also give the outward normals.
+
+The display /Geometry/ shows the local axes: X red, Y green, Z blue. Check them before you interpret shapes.
+
+** Expansion
+SEREP (System Equivalent Reduction Expansion Process) describes each measured shape by a few FE modes. With the FE
+modes at the measured directions \(\Phi_a\) and on all nodes \(\Phi_n\):
+\[ q = \Phi_a^{+}\,\phi_{\mathrm{test}}, \qquad \phi_{\mathrm{exp}} = \Phi_n\,q . \]
+- Tick the FE modes of the basis or type them (7-10, 14). Use clearly fewer modes than measured directions: with
+  equal numbers the sensors are always matched exactly, and with more the result is not unique.
+- *Match* is the MAC between the measured and the expanded shape at the sensors. A low value means that the basis
+  does not contain this mode, or that numbers or directions of sensors are wrong.
+- *MAC* compares the expanded shapes with all FE modes. Only the modes of the basis can have large values, so read
+  it together with the match. /Test – FE, at the sensors/ does not depend on the basis.
+- Closely spaced FE modes, such as the pairs of a round part, share the MAC between them.
+
+** Display and saving
+/Overlay/ shows the expanded shape with the measured motion (orange) and the expansion in the same directions
+(blue): the closer the two, the better. Drag to rotate, Shift + drag to move, use the wheel to zoom.
+/Save/ writes the expanded or the test shapes with their mesh as =.vtu= (ParaView) or =.uff= (datasets 15, 82
+and 55, global directions). /More → Save geometry…/ keeps the sensors, lines, basis and the path of the FE file.
+
 * Hardware notes
 - *Delta-sigma rates.* NI 9234/9232/9250/9235/9236/9260 support only discrete rates (master
   timebase ÷ 256 ÷ n). Modules in one task share one timebase. The NI 9234 (13.1072 MHz) and the NI
@@ -828,6 +988,8 @@ pymodalshaker/
   pq_suite.py        phase-quadrature suite: resonance tracking per level
   harmonics.py       Fourier-series decomposition (FFT lines and least squares)
   results.py         reading saved runs back (Data Viewer)
+  modal.py           modal fitting: indicator functions, pole solvers, mode shapes
+  fe.py              MED files, sensor axes, SEREP expansion, MAC
   export.py          UFF 58 and TDMS writers
   gui/               PySide6 tabs and widgets
 #+end_example

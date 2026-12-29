@@ -19,6 +19,7 @@ dependencies = [
     "nidaqmx>=0.9",
     "pyuff>=2.4",
     "npTDMS>=1.7",
+    "h5py>=3.7",
 ]
 keywords = ["modal testing", "shaker", "FRF", "stepped sine", "phase resonance", "NI-DAQmx", "CompactDAQ",
             "vibration", "nonlinear dynamics"]

@@ -200,6 +200,13 @@ instead of a PyInstaller build, put the path printed by =which pymodalshaker= in
      automatically. *Stop* fades the drive out smoothly and still saves the
      realizations completed so far.
 
+5. *Modal Fitting*: choose a random or stepped-sine run (or any UFF file with FRFs), pick a frequency
+   band on its mode indicator function, and pick poles in the stabilization diagram. See
+   /Modal fitting/ below.
+
+6. *Mode Shapes*: place the test nodes on an FE mesh (or type their coordinates), animate the mode shapes
+   of tab 5, and expand them on the FE mesh with SEREP. See /Mode shapes and SEREP/ below.
+
 /File → Save setup/ stores everything as JSON. The last setup is restored automatically on startup.
 
 *Light and dark mode*: switch with /View → Dark mode/ (=Ctrl+Shift+D=) or the sun/moon button at the
@@ -735,6 +742,87 @@ app) and the app now mutes that one logging category at start-up. To see it agai
 =QT_LOGGING_RULES="qt.qpa.wayland.textinput=true" python -m pymodalshaker=. To run under X11
 (XWayland) instead: =QT_QPA_PLATFORM=xcb python -m pymodalshaker=.
 
+* Modal fitting
+The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode shapes from measured FRFs.
+1. *Data*: scan a folder and choose a run. Only random and stepped-sine runs are listed, because the
+   other suites have no FRFs. /UFF file.../ opens the FRFs (dataset 58) of any UFF file, from a single
+   FRF to several references; you can also drop the file on the tab or paste its path. Choose H1, H2 or Hv, and tick the responses to use.
+   /Labels.../ changes names, node IDs and directions (type, paste a column, or number them in one go) and can
+   save the relabelled FRFs as a new UFF file; the original files are never changed.
+   Motions and forces measured along a negative axis are multiplied by -1, so 1-X and 1+X are the same
+   point: plots, shapes and saved modes are along the positive axes.
+2. *Band*: switch between the indicator functions *CMIF*, *QMIF*, *MMIF* and *NMIF*, and drag the two
+   vertical lines (or type the limits). Drag elsewhere to pan, use the wheel to zoom.
+   For closely spaced modes, /Shift+drag/ zooms to a range and /Zoom: Mode/ (or a double-click in the
+   table) zooms to the selected mode; only the view changes, not the band. /Zoom: Band/ goes back.
+3. *Fit*: choose the method, the maximum model order and its step, and switch on
+   /Stabilization diagram/. It appears on the same plot (right axis: model order) and then follows every
+   change of the band and the settings. The button fills from left to right while the poles are computed.
+   - /PolyMAX (polyreference LSCF)/: clean diagrams, the usual first choice; damping tends low when the
+     FRFs are noisy.
+   - /RFP (rational fraction polynomial)/: one step, fast; over-weights the high frequencies, so it can miss
+     low and weakly excited modes in wide bands.
+   - /IRFP (iterative RFP, reweighted)/: RFP repeated with the weights 1/|D(jω)| of the previous pass, which
+     removes that bias; better for wide bands and noisy data, but slower.
+   - /LSCE / PTD (time domain)/: for clean data and few modes; the most sensitive to noise.
+   - /ERA (time domain, state space)/: strong for weakly excited and close modes in noise.
+   - /Subspace (frequency domain)/: similar to ERA, but also for unevenly spaced lines (e.g. logarithmic
+     stepped sine), which LSCE/PTD and ERA cannot use.
+   - A pole is *stable* (green circle) if its frequency and damping changed by less than the limits
+     since the next lower order, and *frequency stable* (triangle) if only the frequency did.
+4. *Pick poles*: click a pole to pick it, click it again to remove it. After every click the synthesized
+   FRFs are drawn over the measured ones, and the table shows f, ζ and the modal phase collinearity
+   (MPC). Picked modes are kept when you move the band, so a wide range can be fitted band by band:
+   modes inside the current band are fitted over it, the others over the band they were picked in.
+   /Refine/ then adjusts f and ζ of all picked modes together to match the measured FRFs best (nonlinear
+   least squares); pick every visible mode in the band first. It runs in the background and the button
+   shows the progress; click it again to stop. /Unrefine/ goes back.
+5. *Shapes*: complex or real (normal) modes, with residual terms for the modes below and above the
+   band. The bars show the shape of the selected mode.
+6. *Save modes...* writes =<name>.json= (everything), =.csv= (one row per mode and point) and =.uff=
+   (mode shapes, dataset 55; motion responses only). If a response was measured at the node and axis of
+   the reference (drive point), the shapes are mass-normalised in SI units (1/√kg); otherwise their
+   largest component is 1.
+   With more references than responses (roving hammer), the shapes cover the excitation points, by
+   reciprocity. If sensor and force have opposite signs at the drive point although the labels say
+   otherwise, the sign is corrected and the tab tells you to check the directions.
+   /Open modes.../ (or dropping the =.json= on the tab) brings a saved fit back with its FRFs, labels, band and
+   settings, and switches on the stabilization diagram, so you can pick, remove and refine further. If the FRFs
+   were moved, the program asks for them.
+
+The indicator functions, the LSCF pole solver and the shape fit follow the algorithms of
+[[https://github.com/sandialabs/sdynpy][SDynPy]] (Sandia National Laboratories, GPL v3), rewritten for this app; SDynPy itself is not needed.
+RFP, IRFP, LSCE/PTD, ERA, the subspace method and the refinement are independent implementations of the published methods.
+
+* Mode shapes and SEREP
+The /Mode Shapes/ tab shows the modes picked in /Modal Fitting/ (or saved ones: /More → Open saved modes.../) on
+the structure.
+1. *FE model* (optional): /Open FE result.../ reads the mesh, its groups and the mode shapes from a MED file
+   (=.rmed=, =.med=) of Code_Aster / Salome-Meca; dropping the file works too. For solid meshes the program asks
+   whether to import only the surface.
+2. *Sensors*: every node of the test has a row in the table.
+   - With an FE model: /Click on model/ places them one after the other, and /Add/ takes a node group or FE node
+     numbers. /Edit → Number around X, Y, Z/ and /Reverse numbering/ put the numbers in the order of the test.
+   - Without one: type the coordinates or paste them (node, x, y, z). /Lines/ (1-2-3-1) and /Faces/ (1-2-3-4)
+     connect the nodes.
+   - /Lines → Draw/: click the test nodes one after the other to connect them with tracelines; they move with every
+     shape. Click the last node again, right-click or press Esc to end a line, Backspace takes a node back, and
+     drawing over a line removes it. /Loop/ connects all nodes. Without an FE model /Faces → Draw/ does the same for
+     surfaces.
+   - /Local axes/: /Normal = X/ makes the outward surface normal the local X of the sensor, so a channel labelled
+     1+X measured along the normal of node 1. Another local axis is the direction in the surface closest to
+     global Z. /Flip/ turns the normal inwards; global axes and any custom axes are possible as well.
+3. *Expansion*: tick the FE modes that build the expanded shapes, or type them (7-10, 14). The automatic choice
+   is the first elastic modes, half as many as there are measured directions. /Match/ is the MAC between the
+   measured and the expanded shape at the sensors.
+4. *Display*: geometry, test shape, expanded shape, overlay of both, or FE mode, animated. The MAC panel compares
+   test and FE modes; click on a cell to see both.
+5. *Save*: shapes with their mesh as =.vtu= (ParaView) or =.uff= (datasets 15, 82, 55), a picture, and the
+   geometry (/More → Save geometry.../) to use it again.
+
+The 3-D view needs OpenGL 2 or newer; without it the tab still calculates and saves. The workflow follows
+[[https://github.com/Nidish96/SDynPy-WorkBench][SDynPy WorkBench]].
+
 * Project layout
 #+begin_example
 pyproject.toml     packaging (pip install .), entry point 'pymodalshaker'
@@ -752,12 +840,20 @@ pymodalshaker/
   pq_suite.py      phase-quadrature suite: resonance tracking per drive level (secant / peak search)
   harmonics.py     Fourier-series (harmonic) decomposition of stepped-sine blocks
   results.py       reading saved runs back: FRFs, spectra, harmonics, re-processing (Data Viewer)
+  modal.py         modal fitting: indicator functions, pole solvers, mode shapes, saving (Qt-free)
+  fe.py            MED files, sensor axes, SEREP expansion, MAC, saving shapes (Qt-free)
   export.py        UFF 58 (pyuff) and TDMS (npTDMS) writers
   gui/             PySide6 tabs, main window, shared plot widgets & image export,
                    light/dark theme (theme.py) and the colours of both themes (colors.py)
 #+end_example
 
 * Changelog
+** Unreleased
+Modal Fitting tab: indicator functions, stabilization diagram, mode shapes with synthesized FRFs,
+six pole solvers, nonlinear refinement, relabelling of node IDs.
+Mode Shapes tab: FE results from MED files, sensors with local axes, animated shapes, SEREP expansion, MAC.
+Switching between light and dark mode recolours all tabs again (it did not with Qt 6.12).
+
 ** 0.1.0b1 (4 November 2026) --- first beta
 First public release: random, stepped-sine, harmonic and phase-quadrature suites; Data Viewer with
 re-processing and run comparison; external trigger and frame sync; hardware sample-rate check;
