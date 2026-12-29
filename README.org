@@ -159,6 +159,9 @@ instead of a PyInstaller build, put the path printed by =which pymodalshaker= in
      transient die out and the response become periodic;
    - coherence, FRF magnitude and phase (H1/H2/Hv) from 0 to fs/2, updated after every
      realization. Dashed lines mark the band of interest;
+   - as visual aids from all responses together: a /mode indicator/ (CMIF, QMIF, MMIF or NMIF) and the /combined
+     coherence/, the share of the total response power that the force explains, with the lowest single response as a
+     thin line. In a stepped-sine test it is the combined η;
    - progress, and an input-backlog health indicator;
    - *Export plots...*, which saves the live and FRF plots as PNG (2× resolution), SVG or PDF.
 4. *Data Viewer*: point it at a run folder, or at a folder of runs (pick one from the /Run/
@@ -879,6 +882,7 @@ Mode Shapes tab: FE results from MED files, sensors with local axes, animated sh
 Sensor placement wizard (Tools menu): estimates good sensor places from the FE modes; sensors can be moved and edited.
 Sensors can be reordered, selected and deleted in the table and on the model, with undo and redo (both tabs).
 Inputs (shaker, hammer) with directions, and lists of sensors and inputs as CSV, in both tabs.
+Mode indicator functions and combined coherence of all responses on the Measurement tab, live during the test.
 Expanded shapes of solids can be saved on the full model, with its volume elements, or on the surface.
 Switching between light and dark mode recolours all tabs again (it did not with Qt 6.12).
 

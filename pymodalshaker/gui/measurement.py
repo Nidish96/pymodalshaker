@@ -25,6 +25,7 @@ from .pq_views import PQControlPanel, PQResultsView
 from .strobed_view import StrobedView
 from .harmonic_sweep import HarmonicSweepView
 from .harmonics_view import HarmonicsView
+from .. import modal
 from ..frf import FRFResult
 from .plots import DualAxisPlot, FRFStack, export_dialog
 from .colors import C, SOLID
@@ -232,6 +233,7 @@ class MeasurementTab(QWidget):
             cb.setChecked(True)
             cb.setStyleSheet(f"QCheckBox {{ color: {C.est[k]}; font-weight: bold }}")
             cb.toggled.connect(self._redraw_frf)
+            cb.toggled.connect(self._redraw_all)
         self.navg = QLabel("")
         self.frf_sel.currentIndexChanged.connect(self._redraw_frf)
         self.frf = FRFStack()
@@ -241,8 +243,28 @@ class MeasurementTab(QWidget):
         for cb in self.est_cb.values():
             fh.addWidget(cb)
         fh.addWidget(self.navg)
+        self.mif_sel = QComboBox()                  # visual aids from all responses together
+        self.mif_sel.addItem("Off")
+        for k, tip in modal.MIFS.items():
+            self.mif_sel.addItem(k)
+            self.mif_sel.setItemData(self.mif_sel.count() - 1, tip, Qt.ToolTipRole)
+        self.mif_sel.setToolTip("Mode indicator function of all responses, for the ticked estimators.\n"
+                                "CMIF and QMIF peak at modes, MMIF and NMIF dip towards 0.\n"
+                                "All but CMIF need a force as the reference.")
+        self.coh_cb = QCheckBox("Combined coherence")
+        self.coh_note = QLabel()
+        self.coh_note.hide()
+        self.mif_sel.currentIndexChanged.connect(self._redraw_all)
+        self.coh_cb.toggled.connect(self._redraw_all)
+        self.coh_cb.toggled.connect(self.coh_note.setVisible)
+        ah = QHBoxLayout()
+        ah.addWidget(QLabel("<b>All responses</b>  mode indicator:"))
+        for x in (self.mif_sel, self.coh_cb, self.coh_note):
+            ah.addWidget(x)
+        ah.addStretch()
         fl = QVBoxLayout()
         fl.addLayout(fh)
+        fl.addLayout(ah)
         fl.addWidget(self.frf, 1)
         fw = QWidget()
         fw.setLayout(fl)
@@ -388,6 +410,12 @@ class MeasurementTab(QWidget):
             self.left_tabs.setCurrentIndex(0)
         self.frf.set_points(stepped)
         self.frf.set_quality_label("Fundamental fraction η" if stepped else "Coherence γ²")
+        self.coh_cb.setText("Combined η" if stepped else "Combined coherence")
+        self.coh_cb.setToolTip(("Fundamental fraction" if stepped else "Coherence") + " of all responses together, each "
+                               "weighted by its power:\nhow much of the whole response "
+                               + ("is at the excitation frequency." if stepped else "the force explains.")
+                               + "\nThe thin line is the lowest single response: it drops at every antiresonance,\n"
+                               "but if it is low everywhere, one sensor or cable is bad.")
         # right: FRF (random, stepped) | Harmonics vs frequency (stepped) | Strobed view (sine suites) |
         #        Resonance vs amplitude (PQ)
         for i, on in ((0, not (harmonic or pq)), (1, stepped), (2, stepped or harmonic or pq), (3, pq)):
@@ -438,12 +466,14 @@ class MeasurementTab(QWidget):
         cur_f = self.frf_sel.currentText()
         self.frf_sel.clear()
         ref = channels[ref_i]
+        self._ref_unit = ref.units
         self.frf_sel.addItems([f"{channels[i].name} ({channels[i].node}{channels[i].direction}) / "
                                f"{ref.name}  [{channels[i].units}/{ref.units}]" for i in self.resp_idx])
         if cur_f:
             self.frf_sel.setCurrentText(cur_f)
         self.frf_sel.blockSignals(False)
         self.frf.set_band(band)
+        self._band = band
         self._result = None
         self.frf.clear()
         self.sweep.clear("Harmonics appear after the first frequency has been measured.")
@@ -573,6 +603,41 @@ class MeasurementTab(QWidget):
                                 [c.units for c in self.channels], res.ref_i)
         self.navg.setText(f"  {res.n_avg} frequencies" if getattr(self, "_stepped", False) else f"  {res.n_avg} avg")
         self._redraw_frf()
+        self._redraw_all()
+
+    def _redraw_all(self, *_):
+        """Mode indicator function and combined coherence: from all responses, except further force channels."""
+        res, kind = self._result, self.mif_sel.currentText()
+        if kind not in modal.MIFS:
+            self.frf.set_mif([], None)
+        elif res is None:
+            self.frf.set_mif([], {}, kind, kind in modal.LOG_MIFS)
+        self.coh_note.setText(f"<span style='color:{C.ink}'>━ <b>all</b></span> &nbsp;<span style='color:{C.purple}'>━ "
+                              f"selected</span> &nbsp;<span style='color:{C.gray}'>─ lowest</span>")
+        if res is None:
+            return
+        ch = [self.channels[i] for i in self.resp_idx]
+        rows = [j for j, c in enumerate(ch) if not modal.is_force(c.units, c.sensor_type)] or list(range(len(ch)))
+        sel = res.freqs > 0
+        f, units = res.freqs[sel], [ch[j].units for j in rows]
+        H = {k: getattr(res, k)[rows][:, sel] for k in ("H1", "H2", "Hv")}
+        band = (f >= self._band[0]) & (f <= self._band[1])      # no noise from outside the band in the scaling
+        scale = modal.unit_scales(H["H1"][:, band if band.any() else slice(None)], units)[:, None]
+        if self.coh_cb.isChecked():
+            coh = res.coherence[rows][:, sel]
+            self.frf.set_combined(f, modal.combined_coherence(scale * H["H1"], scale * H["H2"], coh), coh.min(axis=0))
+        else:
+            self.frf.set_combined([])
+        if kind in modal.MIFS:
+            deriv = np.array([modal.derivative(c.units, c.sensor_type) for c in (ch[j] for j in rows)])
+            log = kind in modal.LOG_MIFS
+            curves = {}
+            for k, cb in self.est_cb.items():
+                if cb.isChecked():
+                    y = modal.mif(kind, (scale * H[k])[:, None, :], deriv)[0]
+                    curves[k] = np.maximum(y, 1e-30) if log else y
+            unit = f"  [{units[0]}/{self._ref_unit}]" if len(set(units)) == 1 else "  [scaled]"
+            self.frf.set_mif(f, curves, kind + (unit if log else ""), log)
 
     def _redraw_frf(self, *_):
         res = self._result

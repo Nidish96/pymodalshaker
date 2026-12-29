@@ -70,6 +70,15 @@ _SPEC_DERIV = {8: 0, 11: 1, 12: 2}        # UFF 58 specific data type: displacem
 _FORCE = {"N": 1.0, "kN": 1e3, "lbf": 4.4482216152605}
 
 
+def derivative(units: str, sensor_type: str) -> int:
+    """0/1/2 for a displacement, velocity or acceleration (0 for anything else)."""
+    return _UNITS[units][0] if units in _UNITS else 2 if sensor_type.startswith("Accel") else 0
+
+
+def is_force(units: str, sensor_type: str) -> bool:
+    return units in _FORCE or sensor_type.startswith("Force")
+
+
 # ============================================================================= FRF data sets
 @dataclass
 class FRFData:
@@ -95,7 +104,7 @@ class FRFData:
                 if d is not None and override is not None:
                     d = override
             if d is None:
-                d = 2 if r["sensor_type"].startswith("Accel") else 0
+                d = derivative(r["units"], r["sensor_type"])
             elif override is not None and r["units"] in _UNITS:
                 d = override
             if override is not None and r["sensor_type"] in ("Voltage", "Custom"):
@@ -262,10 +271,23 @@ def balance(H: np.ndarray, units: Sequence[str]) -> np.ndarray:
     indicator functions and the pole fit only because of its units. One unit: H unchanged."""
     if len(set(units)) < 2:
         return H
-    H, u = H.copy(), np.array(units)
-    for x in set(units):
-        H[u == x] /= np.sqrt(np.mean(np.abs(H[u == x]) ** 2)) or 1.0
-    return H
+    return H * unit_scales(H, units)[:, None, None]
+
+
+def unit_scales(H: np.ndarray, units: Sequence[str]) -> np.ndarray:
+    """Factor per response for balance()."""
+    s, u = np.ones(len(H)), np.array(units)
+    if len(set(units)) > 1:
+        for x in set(units):
+            s[u == x] = 1 / (np.sqrt(np.mean(np.abs(H[u == x]) ** 2)) or 1.0)
+    return s
+
+
+def combined_coherence(H1: np.ndarray, H2: np.ndarray, coherence: np.ndarray) -> np.ndarray:
+    """One coherence for all responses to one reference, (n_resp, nf) -> (nf,): the share of the total response
+    power that the reference explains, sum(Gyy γ²) / sum(Gyy). An antiresonance of one response hardly matters."""
+    power = np.abs(H1) * np.abs(H2)                                 # Gyy / Gxx
+    return np.sum(power * coherence, axis=0) / (np.sum(power, axis=0) + 1e-300)
 
 
 # ============================================================================= mode indicators

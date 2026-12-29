@@ -353,6 +353,20 @@ response has converged.
   converged block used for the FRF shaded green. You can watch the transient die out.
 - *FRF*: coherence, |H| and phase of the selected response (H1/H2/Hv tick boxes) from 0 to fs/2,
   updated after every realization; dashed lines mark the band.
+- *All responses*: two optional aids that use every response channel except further force channels.
+  - /Mode indicator/ adds a plot for the ticked estimators: CMIF and QMIF peak at modes, MMIF and NMIF dip towards 0. All
+    but CMIF look at the phase and need a force as the reference. With one reference there is one curve, so two modes at
+    almost the same frequency look like one.
+  - /Combined coherence/ adds two lines to the coherence plot. The thick one is the share of the total response power that
+    the force explains, \(\sum_i G_{yy,i}\gamma_i^2 / \sum_i G_{yy,i}\) (channels with other units are scaled to
+    equal RMS in the band first). It stays high at the antiresonance of a single channel; a drop means that the
+    whole measurement is poor there. The thin one is the lowest single response: if it is low everywhere, one
+    sensor or cable is bad. With a single average every coherence is 1. In a stepped-sine test this is the combined η.
+
+#+CAPTION: Visual aids from all responses: combined coherence (thick, top) and the CMIF, whose three peaks are the modes of the simulated structure.
+#+NAME: fig:meas-mif
+#+ATTR_LATEX: :width \textwidth :placement [H]
+[[file:images/31_meas_mode_indicator.png]]
 
 ** FRF estimators
 With \(X\) the reference and \(Y\) a response spectrum at one line, averaged over the realizations:
