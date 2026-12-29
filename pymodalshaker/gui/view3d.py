@@ -73,6 +73,9 @@ def available() -> bool:
 
 class View3D(QWidget):
     clicked = Signal(int)                       # index of the pick point next to the cursor
+    grabbed = Signal(int)                       # a handle was pressed; dragging it then moves it
+    moved = Signal(int)                         # pick point that the grabbed handle was dragged to
+    dropped = Signal()                          # the grabbed handle was let go
     finished = Signal()                         # right click or Esc while a line is drawn
     undone = Signal()                           # Backspace while a line is drawn
 
@@ -85,6 +88,8 @@ class View3D(QWidget):
         self._image, self._stale = QImage(), True                       # the last picture, and whether it is outdated
         self.drawing = False                                            # a line is being drawn, see `rubber`
         self.rubber: Optional[np.ndarray] = None                        # drawn from here to the cursor
+        self.handles = np.zeros((0, 3))                                 # points that can be dragged over the pick points
+        self._held = False
         self.reach = 40.0                                               # px: how close a click has to be
         self.setFocusPolicy(Qt.ClickFocus)
         self.setCursor(Qt.OpenHandCursor)
@@ -371,7 +376,14 @@ class View3D(QWidget):
     # ------------------------------------------------------------------ mouse
     def mousePressEvent(self, ev):
         self._press = self._last = ev.position()
-        self._dragged = False
+        self._dragged = self._held = False
+        if len(self.handles) and ev.button() == Qt.LeftButton:
+            s = self.project(self.handles)
+            d = np.hypot(s[:, 0] - ev.position().x(), s[:, 1] - ev.position().y())
+            near = np.flatnonzero(d < 11)
+            if len(near):                                               # of several, the one in front
+                self._held = True
+                self.grabbed.emit(int(near[np.argmin(s[near, 2])]))
 
     def mouseMoveEvent(self, ev):
         if self._press is None:
@@ -382,6 +394,11 @@ class View3D(QWidget):
         if not self._dragged and (ev.position() - self._press).manhattanLength() < 5:
             return
         self._dragged, self._last = True, ev.position()
+        if self._held:
+            k = self.pick(ev.position())
+            if k >= 0:
+                self.moved.emit(k)
+            return
         if ev.buttons() & Qt.LeftButton and not ev.modifiers() & Qt.ShiftModifier:
             a, b = 0.009 * d.x(), 0.009 * d.y()
             ry = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
@@ -394,7 +411,11 @@ class View3D(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, ev):
-        if self._press is not None and not self._dragged and ev.button() == Qt.LeftButton:
+        if self._held:
+            self._held = False
+            if self._dragged:
+                self.dropped.emit()
+        elif self._press is not None and not self._dragged and ev.button() == Qt.LeftButton:
             k = self.pick(ev.position())
             if k >= 0:
                 self.clicked.emit(k)

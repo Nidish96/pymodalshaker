@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, Qt, QThreadPool, QTimer
+from PySide6.QtCore import QEvent, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
@@ -65,6 +65,10 @@ class _AxesDialog(QDialog):
 
 
 class ModeShapesTab(QWidget):
+    model_changed = Signal()                            # another FE model, or other modes or normals of the same one
+    loading = Signal(bool)                              # an FE file is being read (True), or no longer
+    load_progress = Signal(float)
+
     def __init__(self, source, parent=None):
         """source: the Modal Fitting tab (attributes fit, data; signal fit_changed)."""
         super().__init__(parent)
@@ -140,9 +144,9 @@ class ModeShapesTab(QWidget):
         self.b_fe = _FillButton("Open FE result…")
         self.b_fe.setToolTip("Mesh, groups and mode shapes from a MED file (.rmed, .med) of Code_Aster / Salome-Meca.\n"
                              "You can also drop the file here.")
-        self.b_fe.clicked.connect(self._browse_fe)
+        self.b_fe.clicked.connect(lambda: self._browse_fe())
         self.b_more, m = self._menu_button("More")
-        self.a_modes = m.addAction("Add FE modes from another file…", self._browse_modes)
+        self.a_modes = m.addAction("Add FE modes from another file…", lambda: self._browse_modes())
         self.a_as_mesh = m.addAction("Shell normals as in the mesh")
         self.a_as_mesh.setCheckable(True)
         self.a_as_mesh.setToolTip("Off: the normals of shells point away from the centre of the part")
@@ -436,8 +440,8 @@ class ModeShapesTab(QWidget):
     def _dir(self) -> str:
         return os.path.dirname(self.model.path) if self.model else (self.source.data.folder if self.source.data else "")
 
-    def _browse_fe(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Open FE result", self._dir(), MED_FILTER)
+    def _browse_fe(self, parent: Optional[QWidget] = None):
+        p, _ = QFileDialog.getOpenFileName(parent or self, "Open FE result", self._dir(), MED_FILTER)
         if p:
             self.open_fe(p)
 
@@ -446,15 +450,18 @@ class ModeShapesTab(QWidget):
         self._then = then
         self._job = _Job(fn, {})
         self._job.signals.progress.connect(self.b_fe.set_progress)
+        self._job.signals.progress.connect(self.load_progress)
         self._job.signals.done.connect(self._done)
         for b in (self.b_fe, self.b_more):
             b.setEnabled(False)
         self.b_fe.start()
+        self.loading.emit(True)
         self._pool.start(self._job)
 
     def _done(self, res):
         self._job = None
         self.b_fe.finish()
+        self.loading.emit(False)
         for b in (self.b_fe, self.b_more):
             b.setEnabled(True)
         if isinstance(res, _Cancelled):
@@ -515,6 +522,7 @@ class ModeShapesTab(QWidget):
             self._show_notes()
         self._bounds()
         self._show(GEOMETRY)
+        self.model_changed.emit()
 
     def _modes_changed(self):
         m = self.model
@@ -548,9 +556,11 @@ class ModeShapesTab(QWidget):
         self._everything(fill=True)
         self._bounds()
         self._show(GEOMETRY)
+        self.model_changed.emit()
 
-    def _browse_modes(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Add FE modes", self._dir(), MED_FILTER)
+    def _browse_modes(self, parent: Optional[QWidget] = None):
+        parent = parent or self
+        p, _ = QFileDialog.getOpenFileName(parent, "Add FE modes", self._dir(), MED_FILTER)
         m = self.model
         if p and m is not None and self._job is None:
             def then(found):
@@ -558,12 +568,14 @@ class ModeShapesTab(QWidget):
                     QMessageBox.warning(self, "FE modes", "This file has no displacement field at the nodes.")
                 self._modes_changed()
                 self._everything(fill=True)
+                self.model_changed.emit()
             self._run(lambda progress: fe.read_med_modes(p, m, None, progress), then)
 
     def _shell_normals(self, as_mesh: bool):
         if self.model is not None:
             self.model.set_outward(not as_mesh)
             self._everything()
+            self.model_changed.emit()
 
     def _browse_saved(self):
         p, _ = QFileDialog.getOpenFileName(self, "Open saved modes", self._dir(), "Modal model (*.json)")
@@ -634,6 +646,7 @@ class ModeShapesTab(QWidget):
         self._everything(fill=True)
         self._bounds()
         self._show(GEOMETRY)
+        self.model_changed.emit()
 
     def _apply_geometry(self, g: Dict):
         self.sensors = [fe.Sensor(**s) for s in g["sensors"]]
@@ -669,6 +682,13 @@ class ModeShapesTab(QWidget):
     def _set_sensors(self, sensors: List[fe.Sensor]):
         self.sensors = sensors
         self._everything(fill=True)
+
+    def take_sensors(self, sensors: List[fe.Sensor]):
+        """Sensors of the placement tab, instead of the ones here."""
+        self.lines.setText("")
+        self._trace = []
+        self._set_sensors(sensors)
+        self._show(GEOMETRY)
 
     def _new_frame(self) -> str:
         return fe.NORMAL_X if self.model is not None else fe.GLOBAL

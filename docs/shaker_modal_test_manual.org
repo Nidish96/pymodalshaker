@@ -98,6 +98,8 @@ The window has six tabs that follow the order of a test:
 6. *Mode Shapes* --- the shapes on the structure, and their expansion on an FE mesh
    (Section [[*Mode Shapes and SEREP]]).
 
+/Tools → Sensor placement wizard…/ adds tab 0, which helps to plan the sensors before the test (Section [[*Sensor placement]]).
+
 The suite is chosen *only* on the Output Setup tab. The Measurement tab and the Data Viewer then
 show only what applies to that suite.
 
@@ -913,6 +915,49 @@ modes at the measured directions \(\Phi_a\) and on all nodes \(\Phi_n\):
 /Save/ writes the expanded or the test shapes with their mesh as =.vtu= (ParaView) or =.uff= (datasets 15, 82
 and 55, global directions). /More → Save geometry…/ keeps the sensors, lines, basis and the path of the FE file.
 
+* Sensor placement
+#+CAPTION: Sensor placement: model, modes, settings and sensors (left), estimated places on the benefit map (centre), AutoMAC and the effect of the number of sensors (right).
+#+NAME: fig:placement
+#+ATTR_LATEX: :width \textwidth
+[[file:images/30_sensor_placement.png]]
+
+/Tools → Sensor placement wizard…/ opens tab 0 ([[fig:placement]]). From the mode shapes of an FE model it estimates
+where few sensors can measure all modes and tell them apart. The FE model is shared with the Mode Shapes tab: a file
+opened in one tab is there in the other. Closing tab 0 keeps the sensors until the program ends or another model is opened.
+
+** Settings
+- /Modes to measure/: tick them, or type for example =7-10, 14=. Default: the first ten elastic modes.
+- /Sensors/: the total number. There must be at least as many measured directions as modes; 1.5 times as many is a
+  good start.
+- /Measure/: the direction of the sensors. /Best of X, Y, Z/ chooses one global axis for every place.
+- /Place on/: the whole surface, or a node or element group of the FE model.
+- /Distance/: the smallest distance between two sensors, in percent of the model size.
+
+** Methods
+- /Effective independence/ (Kammer 1991) removes the candidate that contributes least to the independence of the modes,
+  again and again, until the wanted number is left. The usual choice.
+- /EfI, weighted by response/ also takes the average driving-point residue \(\sum\phi^2/\omega\) into account, so it
+  avoids places that hardly move.
+- /QR decomposition/ (Schedlinski and Link 1996) picks the largest independent places one after the other.
+- /MinMAC/ (Carne and Dohrmann 1995) adds the place that gives the smallest off-diagonal AutoMAC.
+
+None of them guarantees the best possible set, and they know only the FE model: accessibility, sensor mass and cables are
+up to you.
+
+** Quality
+The AutoMAC compares the modes with each other at the sensors only. A large value off the diagonal means that the test
+cannot tell these two modes apart. The lower plot shows the largest of these values for other numbers of sensors; click on it to
+choose a number. /Good/ means at most 0.1 with a condition number below 5, /Usable/ at most 0.25 and below 20. These limits are rules
+of thumb. The /Benefit map/ colours the surface by what one more sensor would add there.
+
+** Adjusting
+- Drag a sensor over the model to move it. /Add by click/ adds sensors. Node and direction can also be changed in the table.
+- /Weight/ in the table tells how much depends on a sensor: near 1, the modes cannot be told apart without it.
+- /Keep/: the next estimate does not change this sensor. It is ticked when you add or change a sensor yourself.
+- /Not here/ deletes the selected sensors and excludes the places around them from the next estimate.
+- /Use in tab 6/ makes the sensors the test nodes 1, 2, … of the Mode Shapes tab. A sensor along the surface normal
+  has its local X axis there. /Save list…/ writes nodes, coordinates and directions as CSV.
+
 * Hardware notes
 - *Delta-sigma rates.* NI 9234/9232/9250/9235/9236/9260 support only discrete rates (master
   timebase ÷ 256 ÷ n). Modules in one task share one timebase. The NI 9234 (13.1072 MHz) and the NI
@@ -990,6 +1035,7 @@ pymodalshaker/
   results.py         reading saved runs back (Data Viewer)
   modal.py           modal fitting: indicator functions, pole solvers, mode shapes
   fe.py              MED files, sensor axes, SEREP expansion, MAC
+  placement.py       optimal sensor placement
   export.py          UFF 58 and TDMS writers
   gui/               PySide6 tabs and widgets
 #+end_example

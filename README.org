@@ -823,6 +823,19 @@ the structure.
 The 3-D view needs OpenGL 2 or newer; without it the tab still calculates and saves. The workflow follows
 [[https://github.com/Nidish96/SDynPy-WorkBench][SDynPy WorkBench]].
 
+* Sensor placement
+/Tools → Sensor placement wizard.../ opens tab 0. It uses the FE model of the /Mode Shapes/ tab; a file opened in
+one of the two tabs is there in the other as well.
+
+1. Open an FE result with mode shapes and tick the modes to measure (default: the first ten elastic ones).
+2. Set the number of sensors, what they measure (surface normal, X, Y, Z, best axis, triaxial), where they can be
+   mounted and their smallest distance.
+3. /Estimate sensor locations/: effective independence (Kammer 1991; default), the same weighted by response, QR
+   decomposition (Schedlinski & Link 1996) or MinMAC (Carne & Dohrmann 1995). The tab shows the sensors on the model,
+   the AutoMAC, and what other numbers of sensors would give.
+4. Drag, add, delete or edit sensors; the quality follows at once. Sensors ticked at /Keep/ stay in the next estimate.
+5. /Use in tab 6/ makes them the test nodes there; /Save list.../ writes a CSV file.
+
 * Project layout
 #+begin_example
 pyproject.toml     packaging (pip install .), entry point 'pymodalshaker'
@@ -842,6 +855,7 @@ pymodalshaker/
   results.py       reading saved runs back: FRFs, spectra, harmonics, re-processing (Data Viewer)
   modal.py         modal fitting: indicator functions, pole solvers, mode shapes, saving (Qt-free)
   fe.py            MED files, sensor axes, SEREP expansion, MAC, saving shapes (Qt-free)
+  placement.py     optimal sensor placement (Qt-free)
   export.py        UFF 58 (pyuff) and TDMS (npTDMS) writers
   gui/             PySide6 tabs, main window, shared plot widgets & image export,
                    light/dark theme (theme.py) and the colours of both themes (colors.py)
@@ -852,6 +866,7 @@ pymodalshaker/
 Modal Fitting tab: indicator functions, stabilization diagram, mode shapes with synthesized FRFs,
 six pole solvers, nonlinear refinement, relabelling of node IDs.
 Mode Shapes tab: FE results from MED files, sensors with local axes, animated shapes, SEREP expansion, MAC.
+Sensor placement wizard (Tools menu): estimates good sensor places from the FE modes; sensors can be moved and edited.
 Switching between light and dark mode recolours all tabs again (it did not with Qt 6.12).
 
 ** 0.1.0b1 (4 November 2026) --- first beta

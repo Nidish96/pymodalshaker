@@ -13,7 +13,7 @@ from collections import deque
 
 from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QAction, QKeySequence, QPalette
-from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget,
+from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabBar, QTabWidget,
                                QToolButton)
 
 from ..backends import discover_devices, make_backend
@@ -22,6 +22,7 @@ from ..engine import Callbacks, MeasurementEngine
 from .channel_setup import ChannelTable
 from .measurement import MeasurementTab
 from .modal_fit import ModalFitTab
+from .placement_tab import PlacementTab
 from .shapes_tab import ModeShapesTab
 from .output_setup import OutputSetup
 from .viewer import ViewerTab
@@ -151,6 +152,7 @@ class MainWindow(QMainWindow):
         self.viewer = ViewerTab()
         self.modal = ModalFitTab()
         self.shapes = ModeShapesTab(self.modal)
+        self.placement: Optional[PlacementTab] = None        # tab 0, made when it is asked for
         self.tabs = QTabWidget()
         self.tabs.addTab(self.chan, "1 · Channel Setup")
         self.tabs.addTab(self.out, "2 · Output Setup")
@@ -185,6 +187,8 @@ class MainWindow(QMainWindow):
         self.act_sim = QAction("&Simulation mode (no hardware)", self, checkable=True)
         self.act_sim.toggled.connect(self._update_mode_label)
         h.addAction(self.act_sim)
+        t = self.menuBar().addMenu("&Tools")
+        self._act(t, "Sensor &placement wizard…", self.open_placement)
         v = self.menuBar().addMenu("&View")
         self.act_dark = QAction("&Dark mode", self, checkable=True)
         self.act_dark.setShortcut("Ctrl+Shift+D")
@@ -257,6 +261,19 @@ class MainWindow(QMainWindow):
         self.hw_message = info["message"]
         self._update_mode_label()
         self.statusBar().showMessage(info["message"], 8000)
+
+    # ------------------------------------------------------------------ sensor placement
+    def open_placement(self):
+        """Tools → Sensor placement wizard: tab 0, with the FE model of the Mode Shapes tab."""
+        if self.placement is None:
+            self.placement = PlacementTab(self.shapes)
+            self.placement.show_shapes.connect(lambda: self.tabs.setCurrentWidget(self.shapes))
+        if self.tabs.indexOf(self.placement) < 0:
+            self.tabs.insertTab(0, self.placement, "0 · Sensor Placement")
+            close = QToolButton(text="✕", autoRaise=True, toolTip="Close this tab (the sensors are kept until the program ends)")
+            close.clicked.connect(lambda: self.tabs.removeTab(self.tabs.indexOf(self.placement)))
+            self.tabs.tabBar().setTabButton(0, QTabBar.RightSide, close)
+        self.tabs.setCurrentWidget(self.placement)
 
     # ------------------------------------------------------------------ theme
     def toggle_theme(self, *_):
@@ -546,6 +563,8 @@ class MainWindow(QMainWindow):
             self.thread.quit()
             self.thread.wait(15000)
         self.modal.shutdown()
+        if self.placement is not None:
+            self.placement.shutdown()
         self.shapes.shutdown()
         self.settings.setValue("last_setup", self.gather_config().to_json())
         ev.accept()
