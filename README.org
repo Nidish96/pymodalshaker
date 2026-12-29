@@ -159,6 +159,9 @@ instead of a PyInstaller build, put the path printed by =which pymodalshaker= in
      transient die out and the response become periodic;
    - coherence, FRF magnitude and phase (H1/H2/Hv) from 0 to fs/2, updated after every
      realization. Dashed lines mark the band of interest;
+   - as visual aids from all responses together: a /mode indicator/ (CMIF, QMIF, MMIF or NMIF) and the /combined
+     coherence/, the share of the total response power that the force explains, with the lowest single response as a
+     thin line. In a stepped-sine test it is the combined η;
    - progress, and an input-backlog health indicator;
    - *Export plots...*, which saves the live and FRF plots as PNG (2× resolution), SVG or PDF.
 4. *Data Viewer*: point it at a run folder, or at a folder of runs (pick one from the /Run/
@@ -819,7 +822,8 @@ the structure.
    - /More → Save node list.../ and /Load node list.../: sensors and inputs as CSV.
 3. *Expansion*: tick the FE modes that build the expanded shapes, or type them (7-10, 14). The automatic choice
    is the first elastic modes, half as many as there are measured directions. /Match/ is the MAC between the
-   measured and the expanded shape at the sensors.
+   measured and the expanded shape at the sensors. The column /Input/ shows how well the inputs excite each FE mode, as
+   in the placement wizard; /Select/ can tick the excited modes or untick the others.
 4. *Display*: geometry, test shape, expanded shape, overlay of both, or FE mode, animated. The MAC panel compares
    test and FE modes; click on a cell to see both.
 5. *Save*: shapes with their mesh as =.vtu= (ParaView) or =.uff= (datasets 15, 82, 55), a picture, and the
@@ -879,6 +883,8 @@ Mode Shapes tab: FE results from MED files, sensors with local axes, animated sh
 Sensor placement wizard (Tools menu): estimates good sensor places from the FE modes; sensors can be moved and edited.
 Sensors can be reordered, selected and deleted in the table and on the model, with undo and redo (both tabs).
 Inputs (shaker, hammer) with directions, and lists of sensors and inputs as CSV, in both tabs.
+The basis of the expansion shows how well the inputs excite each FE mode (Mode Shapes tab).
+Mode indicator functions and combined coherence of all responses on the Measurement tab, live during the test.
 Expanded shapes of solids can be saved on the full model, with its volume elements, or on the surface.
 Switching between light and dark mode recolours all tabs again (it did not with Qt 6.12).
 

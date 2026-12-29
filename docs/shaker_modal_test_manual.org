@@ -353,6 +353,20 @@ response has converged.
   converged block used for the FRF shaded green. You can watch the transient die out.
 - *FRF*: coherence, |H| and phase of the selected response (H1/H2/Hv tick boxes) from 0 to fs/2,
   updated after every realization; dashed lines mark the band.
+- *All responses*: two optional aids that use every response channel except further force channels.
+  - /Mode indicator/ adds a plot for the ticked estimators: CMIF and QMIF peak at modes, MMIF and NMIF dip towards 0. All
+    but CMIF look at the phase and need a force as the reference. With one reference there is one curve, so two modes at
+    almost the same frequency look like one.
+  - /Combined coherence/ adds two lines to the coherence plot. The thick one is the share of the total response power that
+    the force explains, \(\sum_i G_{yy,i}\gamma_i^2 / \sum_i G_{yy,i}\) (channels with other units are scaled to
+    equal RMS in the band first). It stays high at the antiresonance of a single channel; a drop means that the
+    whole measurement is poor there. The thin one is the lowest single response: if it is low everywhere, one
+    sensor or cable is bad. With a single average every coherence is 1. In a stepped-sine test this is the combined η.
+
+#+CAPTION: Visual aids from all responses: combined coherence (thick, top) and the CMIF, whose three peaks are the modes of the simulated structure.
+#+NAME: fig:meas-mif
+#+ATTR_LATEX: :width \textwidth :placement [H]
+[[file:images/31_meas_mode_indicator.png]]
 
 ** FRF estimators
 With \(X\) the reference and \(Y\) a response spectrum at one line, averaged over the realizations:
@@ -899,7 +913,7 @@ the mesh and then use /More → Add FE modes from another file…/.
   saved with the geometry.
 - *Inputs*: where the shaker or hammer acts, as test node and local axis (1-X) or global direction (5(0, 0, -1)), with
   commas between several. Or switch on /Click/, click a node and choose the direction. The blue arrow shows the force.
-  If the field is empty, up to three references of the measurement are shown.
+  If the field is empty, the references of the measurement are used (with arrows if there are at most three).
 - *Lists*: /More → Save node list…/ and /Load node list…/ keep sensors, local axes and inputs as CSV
   (Section [[sec:lists]]).
 - *Without an FE model*: type the coordinates or paste rows with node, x, y, z. /Lines/ and /Faces/ connect the
@@ -913,6 +927,11 @@ modes at the measured directions \(\Phi_a\) and on all nodes \(\Phi_n\):
 \[ q = \Phi_a^{+}\,\phi_{\mathrm{test}}, \qquad \phi_{\mathrm{exp}} = \Phi_n\,q . \]
 - Tick the FE modes of the basis or type them (7-10, 14). Use clearly fewer modes than measured directions: with
   equal numbers the sensors are always matched exactly, and with more the result is not unique.
+- The column /Input/ helps to choose them: how much the FE mode moves at the best input along the force, in percent of
+  its largest motion, as in the placement tab. Below 10 % the test hardly contains the mode (red if it is ticked).
+  /Select → Excited by the inputs/ ticks all elastic modes from 10 %, /Untick hardly excited modes/ only removes the
+  weak ones. The column needs an input at a node of the FE model. It says nothing about the frequency range of
+  the test or about how well the sensors tell the modes apart.
 - *Match* is the MAC between the measured and the expanded shape at the sensors. A low value means that the basis
   does not contain this mode, or that numbers or directions of sensors are wrong.
 - *MAC* compares the expanded shapes with all FE modes. Only the modes of the basis can have large values, so read
