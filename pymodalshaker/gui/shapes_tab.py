@@ -81,6 +81,7 @@ class ModeShapesTab(QWidget):
         self._pos = np.zeros((0, 3))                    # of the sensors, NaN: not placed
         self._surface: Optional[fe.Surface] = None      # typed faces, when there is no FE model
         self._lines = np.zeros((0, 2), int)             # typed lines (sensor positions)
+        self._trace: List[int] = []                     # nodes of the line or face being drawn
         self._geometry_note = ""
         self._seen = None                               # the modes shown at present
         self._job: Optional[_Job] = None
@@ -195,13 +196,21 @@ class ModeShapesTab(QWidget):
         self.lines.setToolTip("Lines between test nodes: node numbers with dashes, several lines with commas")
         self.faces.setPlaceholderText("1-2-3, 1-3-4-5")
         self.faces.setToolTip("Surfaces between test nodes, for the drawing and for the outward normals")
+        self.b_line, self.b_face = QPushButton("✎ Draw"), QPushButton("✎ Draw")
+        self.b_line.setToolTip("Click the test nodes one after the other to connect them. Click the last node again, "
+                               "right-click or press Esc\nto end the line; Backspace takes the last node back. "
+                               "Drawing over an existing line removes it.")
+        self.b_face.setToolTip("Click the corners of a surface, then the first corner again")
+        for b in (self.b_line, self.b_face):
+            b.setCheckable(True)
+            b.toggled.connect(lambda on, b=b: self._draw_mode(b, on))
         loop = QPushButton("Loop")
         loop.setToolTip("Connect all sensors in the order of their numbers and close the loop")
         loop.clicked.connect(self._loop)
         for e in (self.lines, self.faces):
-            e.editingFinished.connect(self._everything)
+            e.editingFinished.connect(self._chains_typed)
         self.face_row = QWidget()
-        fr = self._row("Faces", self.faces)
+        fr = self._row("Faces", self.faces, self.b_face)
         fr.setContentsMargins(0, 0, 0, 0)
         self.face_row.setLayout(fr)
 
@@ -252,7 +261,7 @@ class ModeShapesTab(QWidget):
         v.addWidget(QLabel("<b>Sensors</b>"))
         v.addWidget(self.t_sens, 1)
         v.addLayout(self._row(self.b_pick, self.b_add, self.b_edit))
-        v.addLayout(self._row("Lines", self.lines, loop))
+        v.addLayout(self._row("Lines", self.lines, self.b_line, loop))
         v.addWidget(self.face_row)
         low = QWidget()
         v = QVBoxLayout(low)
@@ -401,7 +410,9 @@ class ModeShapesTab(QWidget):
         self.view = View3D()
         self.view.empty = ("Open an FE result (.rmed), or type the coordinates of the test nodes in the table on the "
                            "left.\n\nDrag: rotate   ·   Shift + drag or right drag: move   ·   wheel: zoom")
-        self.view.clicked.connect(self._mesh_clicked)
+        self.view.clicked.connect(self._view_clicked)
+        self.view.finished.connect(self._end_trace)
+        self.view.undone.connect(self._undo_trace)
         self.view_lay.addWidget(self.view)
         self._bounds()
         self._draw()
@@ -418,6 +429,8 @@ class ModeShapesTab(QWidget):
         if self._job is not None:
             self._job.cancel = True
         self._pool.waitForDone(5000)
+        if self.view is not None:
+            self.view.release()
 
     # ------------------------------------------------------------------ files
     def _dir(self) -> str:
@@ -888,8 +901,87 @@ class ModeShapesTab(QWidget):
 
     def _pick_mode(self, on: bool):
         if on:
+            self._draw_off()
             self._show(GEOMETRY)
         self._draw()
+
+    def _draw_off(self):
+        for b in (self.b_line, self.b_face):
+            b.setChecked(False)
+
+    def _draw_mode(self, button: QPushButton, on: bool):
+        """Draw lines or faces by clicking on the test nodes."""
+        self._trace = []
+        if on:
+            for b in (self.b_pick, self.b_line, self.b_face):
+                if b is not button:
+                    b.setChecked(False)
+            self._show(GEOMETRY)
+            if self.view is not None:
+                self.view.setFocus()                    # for Esc and Backspace
+        self._draw()
+
+    def _chains_typed(self):
+        self._trace = []
+        self._everything()
+
+    def _trace_changed(self, chains: List[List[int]], trace: List[int]):
+        """chains: the finished ones. A line is part of the text from its second node on, a face when closed."""
+        self._trace = trace
+        edit = self.lines if self.b_line.isChecked() else self.faces
+        edit.setText(fe.format_chains(chains + ([trace] if self.b_line.isChecked() and len(trace) > 1 else [])))
+        self._everything()
+
+    def _finished(self) -> Optional[List[List[int]]]:
+        """The chains in the text field without the one being drawn; None if the text has an error."""
+        line = self.b_line.isChecked()
+        try:
+            c = fe.parse_chains((self.lines if line else self.faces).text())
+        except ValueError:                              # shown below the tables; do not overwrite the text
+            return None
+        return c[:-1] if line and len(self._trace) > 1 and c and c[-1] == self._trace else c
+
+    def _node_clicked(self, n: int):
+        t, chains = self._trace, self._finished()
+        if chains is None:
+            return
+        if not t:
+            self._trace_changed(chains, [n])
+        elif self.b_face.isChecked():
+            if n == t[0] and len(t) > 2:
+                self._trace_changed(chains + [t], [])
+            elif n not in t:
+                self._trace_changed(chains, t + [n])
+        elif n == t[-1]:
+            self._end_trace()
+        else:
+            rest = fe.cut(chains + [t], t[-1], n)
+            if rest is not None:                        # there was this line: remove it
+                self._trace_changed(rest, [n])
+            elif n == t[0]:                             # a closed loop
+                self._trace_changed(chains + [t + [n]], [])
+            else:
+                self._trace_changed(chains, t + [n])
+
+    def _end_trace(self):
+        """Finish the line; if none is started, stop drawing."""
+        t, chains = self._trace, self._finished()
+        if not t or chains is None:
+            self._draw_off()
+        else:
+            least = 2 if self.b_line.isChecked() else 3
+            self._trace_changed(chains + ([t] if len(t) >= least else []), [])
+
+    def _undo_trace(self):
+        chains = self._finished()
+        if self._trace and chains is not None:
+            self._trace_changed(chains, self._trace[:-1])
+
+    def _view_clicked(self, k: int):
+        if self.b_line.isChecked() or self.b_face.isChecked():
+            self._node_clicked(self.sensors[self._pick_index[k]].node)
+        else:
+            self._mesh_clicked(k)
 
     def _mesh_clicked(self, k: int):
         if not self.b_pick.isChecked() or self.model is None:
@@ -1049,6 +1141,9 @@ class ModeShapesTab(QWidget):
             self.display.button(k).setEnabled(on)
         if not self.display.checkedButton().isEnabled():
             self.display.button(TEST if shapes else GEOMETRY).setChecked(True)
+        placed = sum(self._placed(s) for s in self.sensors)
+        for b, least in ((self.b_line, 2), (self.b_face, 3)):
+            b.setEnabled(self.view is not None and placed >= least)
         self.b_pick.setEnabled(m is not None)
         if m is None:
             self.b_pick.setChecked(False)
@@ -1156,8 +1251,9 @@ class ModeShapesTab(QWidget):
             self._display_clicked(k)
 
     def _display_clicked(self, k: int):
-        if k != GEOMETRY and self.b_pick.isChecked():
+        if k != GEOMETRY:
             self.b_pick.setChecked(False)
+            self._draw_off()
         self.b_play.setEnabled(k != GEOMETRY)
         self._play()
         self._draw()
@@ -1220,16 +1316,18 @@ class ModeShapesTab(QWidget):
         base = QColor("#59616a" if C.dark else "#c3ccd4")
         edge = QColor("#15171a" if C.dark else "#3b4652")
 
+        drawing = k == GEOMETRY and (self.b_line.isChecked() or self.b_face.isChecked())
+
         if mesh is not None:
             mag = np.linalg.norm(mesh, axis=1)
             color = pg.colormap.get("viridis").map(mag / (mag.max() or 1), mode="float")
         if surf is not None and len(surf.tris):
             i = surf.tris.ravel()
             if mesh is None:
-                v.set_layer("surface", TRIANGLES, points[i], base, alpha=0.35 if k == TEST else 1.0)
+                v.set_layer("surface", TRIANGLES, points[i], base, alpha=0.35 if k == TEST or drawing else 1.0)
             else:
                 v.set_layer("surface", TRIANGLES, points[i], color[i], mesh[i])
-        still = mesh is None and k == TEST
+        still = mesh is None and (k == TEST or drawing)
         for name, pairs in (("edges", surf.edges if surf is not None and self.edges.isChecked() else None),
                             ("beams", m.lines if m is not None else None)):
             if pairs is not None and len(pairs):
@@ -1241,8 +1339,12 @@ class ModeShapesTab(QWidget):
             i = self._lines.ravel()
             if sens is not None:
                 v.set_layer("rest", LINES, self._pos[i], C.gray, alpha=0.5, pull=1e-4)
-            v.set_layer("lines", LINES, self._pos[i], C.ink if sens is None else C.orange,
-                        None if sens is None else sens[i], size=2.0, pull=2e-4)
+            move = sens
+            if sens is None and mesh is not None:       # expanded or FE shape: the lines go with the mesh
+                move = np.where((self._rows >= 0)[:, None], mesh[self._rows], 0)
+            v.set_layer("lines", LINES, self._pos[i], C.orange if sens is not None else C.ink if move is None else C.red,
+                        None if move is None else move[i], size=2.0 if move is None else 3.0,
+                        pull=2e-4 if m is None else 0.012)      # straight lines cut through a curved surface
         if len(at) and k != FEM and k != EXPANDED:
             d = None if sens is None else sens[at]
             rows = {i.row() for i in self.t_sens.selectedIndexes()} if k == GEOMETRY else ()
@@ -1271,9 +1373,28 @@ class ModeShapesTab(QWidget):
                        default=max((s.node for s in self.sensors), default=0) + 1)
             v.text = f"Click on the mesh to place node {free}"
             v.setCursor(Qt.CrossCursor)
+            v.reach = 40.0
+        elif drawing:
+            self._pick_index, v.reach = at, 25.0
+            v.pick_points, v.pick_tris = pos, np.zeros((0, 3), int)      # the mesh is transparent meanwhile
+            v.setCursor(Qt.CrossCursor)
+            face = self.b_face.isChecked()
+            where = {s.node: self._pos[i] for i, s in enumerate(self.sensors) if self._placed(s)}
+            t = [where[n] for n in self._trace if n in where]
+            if len(t) > 1:
+                v.set_layer("trace", LINES, np.repeat(np.array(t), 2, axis=0)[1:-1], C.red, size=3.0, pull=4e-4)
+            if not t:
+                v.text = "Click the first corner of the surface" if face else "Click the node where the line starts"
+            else:
+                v.text = f"From node {self._trace[-1]}: click the next one · " + (
+                    "click the first corner again to close" if face else "Esc or right-click ends the line") + \
+                    " · Backspace takes back"
         else:
             v.pick_points = np.zeros((0, 3))
             v.setCursor(Qt.OpenHandCursor)
+        v.drawing = drawing
+        v.rubber = t[-1] if drawing and t else None
+        v.setMouseTracking(v.rubber is not None)
         v.update()
 
     # ------------------------------------------------------------------ saving
@@ -1304,5 +1425,5 @@ class ModeShapesTab(QWidget):
         if self.view is None:
             return
         p, _ = QFileDialog.getSaveFileName(self, "Save picture", os.path.join(self._dir(), "mode_shape.png"), "PNG (*.png)")
-        if p and not self.view.grabFramebuffer().save(p if p.lower().endswith(".png") else p + ".png"):
+        if p and not self.view.grab().save(p if p.lower().endswith(".png") else p + ".png"):
             QMessageBox.warning(self, "Save", "The picture could not be saved.")

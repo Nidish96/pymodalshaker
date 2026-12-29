@@ -885,6 +885,11 @@ the mesh and then use /More → Add FE modes from another file…/.
   Y.) /Global axes/ and /Custom…/ do not need a surface.
 - *Outward*: away from the material for solids, away from the centre of the part for shells. /Flip/ turns single
   normals; /More → Shell normals as in the mesh/ uses the orientation of the elements.
+- *Tracelines*: switch on /Draw/ next to /Lines/ and click the test nodes one after the other. Click the last node
+  again, right-click or press Esc to end a line; clicking its first node closes the loop. Backspace takes the last
+  node back, and drawing over an existing line removes it. The lines are also written as text (1-2-3-1, 5-6), which
+  you can edit. /Loop/ connects all nodes in the order of their numbers. The lines move with every shape and are
+  saved with the geometry.
 - *Without an FE model*: type the coordinates or paste rows with node, x, y, z. /Lines/ and /Faces/ connect the
   nodes; faces also give the outward normals.
 

@@ -4,6 +4,9 @@
 
 """3-D view of a mesh and its vibration, drawn with Qt's own OpenGL classes (no further packages).
 
+The picture is rendered off-screen and painted into an ordinary widget. A QOpenGLWidget would make Qt rebuild
+the whole main window when it appears (it vanishes for a moment), and draw every other tab with OpenGL as well.
+
 A layer is a set of triangles, lines or points. Every vertex has a position, a complex displacement and a
 colour; the graphics card moves it by scale · Re(displacement · e^{jθ}), so an animation costs nothing here.
 """
@@ -13,10 +16,11 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QMatrix4x4, QOpenGLContext, QPainter, QPen, QSurfaceFormat
-from PySide6.QtOpenGL import QOpenGLBuffer, QOpenGLShader, QOpenGLShaderProgram, QOpenGLVertexArrayObject
-from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QCursor, QFont, QImage, QMatrix4x4, QOffscreenSurface, QOpenGLContext, QPainter, QPen)
+from PySide6.QtOpenGL import (QOpenGLBuffer, QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat, QOpenGLShader,
+                               QOpenGLShaderProgram, QOpenGLVertexArrayObject)
+from PySide6.QtWidgets import QWidget
 
 from .colors import C
 
@@ -63,23 +67,26 @@ class _Layer:
 
 
 def available() -> bool:
-    """Whether this computer can draw with OpenGL. Asked before the first View3D: a window that contains one
-    and has no OpenGL would stay empty."""
-    c = QOpenGLContext()
-    return c.create()
+    """Whether this computer can draw with OpenGL."""
+    return QOpenGLContext().create()
 
 
-class View3D(QOpenGLWidget):
+class View3D(QWidget):
     clicked = Signal(int)                       # index of the pick point next to the cursor
+    finished = Signal()                         # right click or Esc while a line is drawn
+    undone = Signal()                           # Backspace while a line is drawn
 
     def __init__(self):
         super().__init__()
-        fmt = QSurfaceFormat.defaultFormat()
-        fmt.setDepthBufferSize(24)
-        fmt.setSamples(4)
-        self.setFormat(fmt)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
         self.setMinimumSize(320, 240)
-        self.setMouseTracking(False)
+        self._context: Optional[QOpenGLContext] = None
+        self._target: Optional[QOpenGLFramebufferObject] = None
+        self._image, self._stale = QImage(), True                       # the last picture, and whether it is outdated
+        self.drawing = False                                            # a line is being drawn, see `rubber`
+        self.rubber: Optional[np.ndarray] = None                        # drawn from here to the cursor
+        self.reach = 40.0                                               # px: how close a click has to be
+        self.setFocusPolicy(Qt.ClickFocus)
         self.setCursor(Qt.OpenHandCursor)
         self.layers: Dict[str, _Layer] = {}
         self._dead: List[QOpenGLBuffer] = []
@@ -190,9 +197,23 @@ class View3D(QOpenGLWidget):
             self.update()
 
     # ------------------------------------------------------------------ drawing
-    def initializeGL(self):
-        self.context().aboutToBeDestroyed.connect(self._free, Qt.DirectConnection)
-        es = self.context().isOpenGLES()
+    def update(self):
+        self._stale = True
+        super().update()
+
+    def _start(self) -> bool:
+        """The context and the program, once. False if there is no usable OpenGL."""
+        if self._context is not None or self.failed:
+            return not self.failed
+        self._context = QOpenGLContext(self)
+        self._surface = QOffscreenSurface()
+        ok = self._context.create()
+        self._surface.setFormat(self._context.format())
+        self._surface.create()
+        if not ok or not self._context.makeCurrent(self._surface):
+            self.failed = "3-D graphics are not available: OpenGL could not be started."
+            return False
+        es = self._context.isOpenGLES()
         head = "#extension GL_OES_standard_derivatives : enable\nprecision highp float;\n" if es else "#version 120\n"
         plain = "" if es else "#define lowp\n#define highp\n"
         self.program = p = QOpenGLShaderProgram(self)
@@ -202,39 +223,69 @@ class View3D(QOpenGLWidget):
             p.bindAttributeLocation(name, k)
         if not ok or not p.link():
             self.failed = "3-D graphics are not available: " + (p.log().strip() or "OpenGL 2 is needed.")
-            self.program = None
+            return False
         self.vao = QOpenGLVertexArrayObject(self)
         self.vao.create()
-        for lay in self.layers.values():                                # a new context: upload again
-            lay.buffer = None
+        return True
 
-    def _free(self):
-        self.makeCurrent()
-        for lay in self.layers.values():
-            if lay.buffer is not None:
-                lay.buffer.destroy()
-                lay.buffer = None
-        self._dead.clear()
-        self.program = None
-        self.doneCurrent()
+    def release(self):
+        """Free everything on the graphics card (called when the app closes)."""
+        self.play(False)
+        if self._context is None or not self._context.makeCurrent(self._surface):
+            return
+        for b in self._dead + [lay.buffer for lay in self.layers.values() if lay.buffer is not None]:
+            b.destroy()
+        self._dead, self.layers = [], {}
+        if self.program is not None:
+            self.program.removeAllShaders()
+        self.program = self._target = None
+        self._context.doneCurrent()
+        self.failed = "closed"
 
-    def paintGL(self):
-        gl = self.context().functions()
+    def _render(self):
+        """Draw the layers off-screen and keep the picture."""
+        self._stale = False
+        if not self._start() or not self._context.makeCurrent(self._surface):
+            return
+        ratio = self.devicePixelRatioF()
+        size = QSize(max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio)))
+        if self._target is None or self._target.size() != size:
+            fmt = QOpenGLFramebufferObjectFormat()
+            fmt.setAttachment(QOpenGLFramebufferObject.CombinedDepthStencil)
+            fmt.setSamples(4)
+            self._target = QOpenGLFramebufferObject(size, fmt)
+        gl = self._context.functions()
+        self._target.bind()
+        gl.glViewport(0, 0, size.width(), size.height())
         bg = QColor(C.plot_bg)
         gl.glClearColor(bg.redF(), bg.greenF(), bg.blueF(), 1.0)
         gl.glClear(0x4000 | 0x0100)
         for b in self._dead:
             b.destroy()
         self._dead.clear()
-        if self.program is not None and self.layers:
+        if self.layers:
             gl.glColorMask(True, True, True, False)                     # the picture itself stays opaque
             self._draw_layers(gl)
             gl.glColorMask(True, True, True, True)
-        self._paint_text()
+        self._target.release()
+        self._image = self._target.toImage().convertToFormat(QImage.Format_RGB32)
+        self._image.setDevicePixelRatio(ratio)
+        self._context.doneCurrent()
+
+    def paintEvent(self, _):
+        ratio = self.devicePixelRatioF()
+        if self._stale or self._image.size() != QSize(round(self.width() * ratio), round(self.height() * ratio)):
+            self._render()
+        q = QPainter(self)
+        q.fillRect(self.rect(), QColor(C.plot_bg))
+        if self.layers and not self.failed:
+            q.drawImage(0, 0, self._image)
+        self._paint_text(q)
+        q.end()
 
     def _draw_layers(self, gl):
         for cap in (_DEPTH, _BLEND, _PROGRAM_SIZE, _SPRITE):
-            if cap not in (_PROGRAM_SIZE, _SPRITE) or not self.context().isOpenGLES():
+            if cap not in (_PROGRAM_SIZE, _SPRITE) or not self._context.isOpenGLES():
                 gl.glEnable(cap)
         gl.glDepthMask(True)
         gl.glDepthFunc(0x0203)
@@ -280,15 +331,13 @@ class View3D(QOpenGLWidget):
             self.vao.release()
         p.release()
 
-    def _paint_text(self):
-        q = QPainter(self)
+    def _paint_text(self, q: QPainter):
         q.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         fg = QColor(C.plot_fg)
         message = self.failed or ("" if self.layers else self.empty)
         if message:
             q.setPen(QColor(C.muted))
             q.drawText(QRectF(self.rect()).adjusted(30, 30, -30, -30), Qt.AlignCenter | Qt.TextWordWrap, message)
-            q.end()
             return
         if self.labels:
             font = QFont(self.font())
@@ -306,6 +355,10 @@ class View3D(QOpenGLWidget):
         if self.text:
             q.setPen(fg)
             q.drawText(QRectF(self.rect()).adjusted(12, 10, -12, -10), Qt.AlignTop | Qt.AlignLeft, self.text)
+        if self.rubber is not None:                                     # the line being drawn
+            x, y, _ = self.project(self.rubber[None])[0]
+            q.setPen(QPen(QColor(C.red), 2, Qt.DashLine))
+            q.drawLine(QPointF(x, y), QPointF(self.mapFromGlobal(QCursor.pos())))
         o = QPointF(44, self.height() - 44)                             # the global axes
         for k in np.argsort(self.rot[2]):
             v = self.rot[:, k]
@@ -314,7 +367,6 @@ class View3D(QOpenGLWidget):
             end = o + QPointF(v[0], -v[1]) * 26
             q.drawLine(o, end)
             q.drawText(QRectF(end.x() + 7 * v[0] - 8, end.y() - 7 * v[1] - 8, 16, 16), Qt.AlignCenter, "XYZ"[k])
-        q.end()
 
     # ------------------------------------------------------------------ mouse
     def mousePressEvent(self, ev):
@@ -323,6 +375,8 @@ class View3D(QOpenGLWidget):
 
     def mouseMoveEvent(self, ev):
         if self._press is None:
+            if self.rubber is not None:
+                super().update()                                        # the same picture, another line to the cursor
             return
         d = ev.position() - self._last
         if not self._dragged and (ev.position() - self._press).manhattanLength() < 5:
@@ -344,22 +398,32 @@ class View3D(QOpenGLWidget):
             k = self.pick(ev.position())
             if k >= 0:
                 self.clicked.emit(k)
+        elif self.drawing and not self._dragged and ev.button() == Qt.RightButton:
+            self.finished.emit()
         self._press = None
 
+    def keyPressEvent(self, ev):
+        if self.drawing and ev.key() == Qt.Key_Escape:
+            self.finished.emit()
+        elif self.drawing and ev.key() == Qt.Key_Backspace:
+            self.undone.emit()
+        else:
+            super().keyPressEvent(ev)
+
     def mouseDoubleClickEvent(self, ev):
-        self._press = None
+        self.mousePressEvent(ev) if self.drawing else None              # quick clicks on two nodes
 
     def wheelEvent(self, ev):
         self.zoom = float(np.clip(self.zoom * 1.0015 ** ev.angleDelta().y(), 0.1, 200))
         self.update()
 
-    def pick(self, at: QPointF, radius: float = 40.0) -> int:
-        """The visible pick point nearest to the cursor, -1 if there is none within `radius` pixels."""
+    def pick(self, at: QPointF) -> int:
+        """The visible pick point nearest to the cursor, -1 if there is none within `reach` pixels."""
         if not len(self.pick_points):
             return -1
         s = self.project(self.pick_points)
         d = np.hypot(s[:, 0] - at.x(), s[:, 1] - at.y())
-        near = np.flatnonzero(d < radius)
+        near = np.flatnonzero(d < self.reach)
         near = near[np.argsort(d[near], kind="stable")]
         if not len(near):
             return -1

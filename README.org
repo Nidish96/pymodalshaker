@@ -805,6 +805,10 @@ the structure.
      numbers. /Edit → Number around X, Y, Z/ and /Reverse numbering/ put the numbers in the order of the test.
    - Without one: type the coordinates or paste them (node, x, y, z). /Lines/ (1-2-3-1) and /Faces/ (1-2-3-4)
      connect the nodes.
+   - /Lines → Draw/: click the test nodes one after the other to connect them with tracelines; they move with every
+     shape. Click the last node again, right-click or press Esc to end a line, Backspace takes a node back, and
+     drawing over a line removes it. /Loop/ connects all nodes. Without an FE model /Faces → Draw/ does the same for
+     surfaces.
    - /Local axes/: /Normal = X/ makes the outward surface normal the local X of the sensor, so a channel labelled
      1+X measured along the normal of node 1. Another local axis is the direction in the surface closest to
      global Z. /Flip/ turns the normal inwards; global axes and any custom axes are possible as well.

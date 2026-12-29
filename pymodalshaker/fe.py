@@ -661,6 +661,25 @@ def parse_chains(text: str) -> List[List[int]]:
     return out
 
 
+def format_chains(chains: Sequence[Sequence[int]]) -> str:
+    return ", ".join("-".join(map(str, c)) for c in chains)
+
+
+def cut(chains: Sequence[Sequence[int]], a: int, b: int) -> Optional[List[List[int]]]:
+    """The chains without the line a-b; None if there is no such line."""
+    out, found = [], False
+    for c in chains:
+        part = list(c[:1])
+        for x, y in zip(c, c[1:]):
+            if {x, y} == {a, b}:
+                found = True
+                out.append(part)
+                part = []
+            part.append(y)
+        out.append(part)
+    return [c for c in out if len(c) > 1] if found else None
+
+
 def ring_order(points: np.ndarray, axis: int = 2) -> np.ndarray:
     """Order of points by their angle around the given axis through their centre, starting at 0°."""
     p = points - points.mean(axis=0)
