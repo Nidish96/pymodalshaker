@@ -913,7 +913,7 @@ the mesh and then use /More → Add FE modes from another file…/.
   saved with the geometry.
 - *Inputs*: where the shaker or hammer acts, as test node and local axis (1-X) or global direction (5(0, 0, -1)), with
   commas between several. Or switch on /Click/, click a node and choose the direction. The blue arrow shows the force.
-  If the field is empty, up to three references of the measurement are shown.
+  If the field is empty, the references of the measurement are used (with arrows if there are at most three).
 - *Lists*: /More → Save node list…/ and /Load node list…/ keep sensors, local axes and inputs as CSV
   (Section [[sec:lists]]).
 - *Without an FE model*: type the coordinates or paste rows with node, x, y, z. /Lines/ and /Faces/ connect the
@@ -927,6 +927,11 @@ modes at the measured directions \(\Phi_a\) and on all nodes \(\Phi_n\):
 \[ q = \Phi_a^{+}\,\phi_{\mathrm{test}}, \qquad \phi_{\mathrm{exp}} = \Phi_n\,q . \]
 - Tick the FE modes of the basis or type them (7-10, 14). Use clearly fewer modes than measured directions: with
   equal numbers the sensors are always matched exactly, and with more the result is not unique.
+- The column /Input/ helps to choose them: how much the FE mode moves at the best input along the force, in percent of
+  its largest motion, as in the placement tab. Below 10 % the test hardly contains the mode (red if it is ticked).
+  /Select → Excited by the inputs/ ticks all elastic modes from 10 %, /Untick hardly excited modes/ only removes the
+  weak ones. The column needs an input at a node of the FE model. It says nothing about the frequency range of
+  the test or about how well the sensors tell the modes apart.
 - *Match* is the MAC between the measured and the expanded shape at the sensors. A low value means that the basis
   does not contain this mode, or that numbers or directions of sensors are wrong.
 - *MAC* compares the expanded shapes with all FE modes. Only the modes of the basis can have large values, so read
