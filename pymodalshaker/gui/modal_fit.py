@@ -1,0 +1,960 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 The pymodalshaker authors
+# This file is part of pymodalshaker; see the LICENSE file for the full GPL v3 terms.
+
+"""Modal Fitting tab: choose an FRF data set, a frequency band on its mode indicator function, a pole
+solver, and pick poles in the stabilization diagram drawn on the same plot. The synthesized FRFs, the
+table of frequencies and damping ratios and the mode shapes follow every click. The numerics are in
+``modal.py``."""
+
+from __future__ import annotations
+
+import datetime as _dt
+import os
+from typing import Dict, List, Optional
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+                               QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
+                               QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton,
+                               QVBoxLayout, QWidget)
+
+from .. import modal
+from ..results import detect_suite, find_runs, scan_run
+from .colors import SOLID, C
+from .plots import export_dialog
+
+AXIS_W, RIGHT_W = 66, 46              # equal axis widths keep the x axes of all plots aligned
+PICK_RADIUS = 14                      # px: how close a click has to be to a pole
+TYPES = {"Auto (from units)": None, "Acceleration": 2, "Velocity": 1, "Displacement": 0}
+
+
+class _Signals(QObject):
+    done = Signal(object)             # Poles, or the exception
+
+
+class _PoleJob(QRunnable):
+    def __init__(self, kwargs: Dict):
+        super().__init__()
+        self.kwargs, self.signals = kwargs, _Signals()
+
+    def run(self):
+        try:
+            res = modal.stabilization(**self.kwargs)
+        except Exception as e:
+            res = e
+        try:
+            self.signals.done.emit(res)
+        except RuntimeError:          # the window was closed meanwhile
+            pass
+
+
+def _same(a: Dict, b: Dict) -> bool:
+    return a["method"] == b["method"] and a["order"] == b["order"] and abs(a["f"] - b["f"]) < 1e-9 * b["f"]
+
+
+class ModalFitTab(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.data: Optional[modal.FRFData] = None
+        self.poles: Optional[modal.Poles] = None
+        self.picks: List[Dict] = []             # f, zeta, L, order, method, band; sorted by f
+        self.fit: Optional[modal.Fit] = None
+        self._stash: Dict[str, List[Dict]] = {}  # picks of the data sets opened in this session
+        self._key = ""
+        self._pending = ""                      # folder to open when the tab is shown next
+        self._hover: Optional[tuple] = None     # ("pick" | "pole", index)
+        self._busy = self._again = False
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(1)
+        self._timer = QTimer(self, singleShot=True, interval=150)
+        self._timer.timeout.connect(self._start_job)
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(self._build_top())
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(self._build_left())
+        split.addWidget(self._build_plots())
+        split.setStretchFactor(1, 1)
+        split.setSizes([330, 1070])
+        lay.addWidget(split, 1)
+        self._show_modes()
+        self._set_ready(False)
+        self._message("Choose a folder with random or stepped-sine runs, or a UFF file with FRFs.")
+
+    # ------------------------------------------------------------------ construction
+    def _build_top(self) -> QHBoxLayout:
+        self.folder = QLineEdit()
+        self.folder.setPlaceholderText("A run folder, or a folder containing run folders (random or stepped sine)")
+        self.folder.returnPressed.connect(self.rescan)
+        browse = QToolButton(text="…")
+        browse.clicked.connect(self._browse)
+        scan = QPushButton("↻ Scan")
+        scan.clicked.connect(self.rescan)
+        uff = QPushButton("UFF file…")
+        uff.setToolTip("Open the FRFs (dataset 58) of any UFF file; several references are supported")
+        uff.clicked.connect(self._browse_uff)
+        self.run_sel = QComboBox()
+        self.run_sel.setToolTip("Runs with FRFs. Harmonic and phase-quadrature runs have none and are not listed.")
+        self.run_sel.currentIndexChanged.connect(self._load_selected)
+        self.est = QComboBox()
+        self.est.setToolTip("FRF estimator to fit")
+        self.est.currentIndexChanged.connect(self._data_changed)
+        self.resp_btn = QToolButton(popupMode=QToolButton.InstantPopup)
+        self.resp_btn.setToolTip("Responses used for the indicator functions and the fit")
+        self.resp_menu = QMenu(self)
+        self.resp_btn.setMenu(self.resp_menu)
+        h = QHBoxLayout()
+        h.addWidget(QLabel("<b>Folder</b>"))
+        h.addWidget(self.folder, 1)
+        for w in (browse, scan, uff, QLabel("Run")):
+            h.addWidget(w)
+        h.addWidget(self.run_sel, 1)
+        h.addWidget(self.est)
+        h.addWidget(self.resp_btn)
+        return h
+
+    def _spin(self, lo, hi, val, step=1.0, dec=None, suffix="", tip="", slot=None):
+        s = QSpinBox() if dec is None else QDoubleSpinBox(decimals=dec)
+        s.setRange(lo, hi)
+        s.setSingleStep(step)
+        s.setValue(val)
+        s.setSuffix(suffix)
+        s.setToolTip(tip)
+        s.setKeyboardTracking(False)
+        if slot:
+            s.valueChanged.connect(slot)
+        return s
+
+    @staticmethod
+    def _row(*widgets) -> QHBoxLayout:
+        h = QHBoxLayout()
+        h.setSpacing(5)
+        for w in widgets:
+            if isinstance(w, str):
+                h.addWidget(QLabel(w))
+            else:
+                h.addWidget(w, 0 if isinstance(w, QCheckBox) else 1)
+        return h
+
+    def _build_left(self) -> QWidget:
+        self.f_lo = self._spin(0, 1e6, 0, 1, 2, " Hz", "Lower band limit (or drag the line on the plot)",
+                               self._band_from_spins)
+        self.f_hi = self._spin(0, 1e6, 0, 1, 2, " Hz", "Upper band limit (or drag the line on the plot)",
+                               self._band_from_spins)
+        self.method = QComboBox()
+        self.method.addItems(list(modal.METHODS))
+        self.method.setToolTip("Polyreference LSCF: clean diagrams, the usual first choice; damping tends low when the "
+                               "FRFs are noisy.\nRFP: one common denominator for all FRFs; more scattered diagrams, "
+                               "often better damping values.")
+        self.max_order = self._spin(2, 200, 40, 2, tip="Highest polynomial order. An order n describes up to n/2 modes "
+                                    "(LSCF: per reference).", slot=self._refit)
+        self.step = self._spin(1, 20, 2, 1, tip="Increment of the polynomial order", slot=self._refit)
+        self.f_tol = self._spin(0.01, 20, 1, 0.1, 2, " %", "Frequency change to the next lower order", self._refit)
+        self.z_tol = self._spin(0.1, 100, 5, 1, 1, " %", "Damping change to the next lower order (relative)",
+                                self._refit)
+        self.z_max = self._spin(0.1, 100, 20, 1, 1, " %", "Hide poles with more damping than this", self._draw_poles)
+        self.show_unstable = QCheckBox("unstable")
+        self.show_unstable.setChecked(True)
+        self.show_unstable.setToolTip("Also show poles that are not stable in both frequency and damping")
+        self.show_unstable.toggled.connect(self._draw_poles)
+        self.frf_type = QComboBox()
+        self.frf_type.addItems(list(TYPES))
+        self.frf_type.setToolTip("What the motion responses measure. Auto reads it from the units (g, m/s², m/s, mm, …).")
+        self.shape_type = QComboBox()
+        self.shape_type.addItems(["Complex", "Real (normal)"])
+        self.shape_type.setToolTip("Complex: general viscous damping. Real: proportional damping, normal modes.")
+        self.res_lo, self.res_hi = QCheckBox("low"), QCheckBox("high")
+        for cb, what in ((self.res_lo, "below"), (self.res_hi, "above")):
+            cb.setChecked(True)
+            cb.setToolTip(f"Residual term for the modes {what} the band")
+            cb.toggled.connect(self._update_fit)
+        self.method.currentIndexChanged.connect(self._refit)
+        self.frf_type.currentIndexChanged.connect(self._data_changed)
+        self.shape_type.currentIndexChanged.connect(self._update_fit)
+
+        self.stab = QPushButton("Stabilization diagram", checkable=True)
+        self.stab.setToolTip("Fit poles of increasing order in the band and show them on the plot.\n"
+                             "While it is on, the diagram follows every change of the band and the settings.")
+        self.stab.setStyleSheet(f"QPushButton {{ padding: 6px; font-weight: bold }} QPushButton:checked "
+                                f"{{ background: {SOLID['go']}; color: white }}")
+        self.stab.toggled.connect(self._stab_toggled)
+
+        form = QFormLayout()
+        form.setVerticalSpacing(5)
+        form.addRow("Band", self._row(self.f_lo, "–", self.f_hi))
+        form.addRow("Fit", self.method)
+        form.addRow("Order", self._row("max", self.max_order, "step", self.step))
+        form.addRow("Stable if", self._row("Δf <", self.f_tol, "Δζ <", self.z_tol))
+        form.addRow("Show", self._row("ζ <", self.z_max, self.show_unstable))
+        form.addRow(self.stab)
+        line = QFrame(frameShape=QFrame.HLine, frameShadow=QFrame.Sunken)
+        form.addRow(line)
+        form.addRow("FRF type", self.frf_type)
+        form.addRow("Shapes", self.shape_type)
+        form.addRow("Residuals", self._row(self.res_lo, self.res_hi, ""))
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Mode", "f (Hz)", "ζ (%)", "MPC", "Order"])
+        self.table.horizontalHeaderItem(3).setToolTip("Modal phase collinearity: 1 = all points move in or out of "
+                                                      "phase; low values point to noise or a poor pole")
+        self.table.horizontalHeaderItem(4).setToolTip("Polynomial order the pole was picked at")
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(24)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.setMinimumHeight(120)
+        self.table.itemSelectionChanged.connect(self._mode_selected)
+        QShortcut(QKeySequence.Delete, self.table, self._remove_selected, context=Qt.WidgetShortcut)
+        self.b_del = QPushButton("Remove")
+        self.b_del.setToolTip("Remove the selected mode (Delete), or click its pole again")
+        self.b_del.clicked.connect(self._remove_selected)
+        self.b_clear = QPushButton("Clear")
+        self.b_clear.clicked.connect(self._clear)
+        self.b_save = QPushButton("💾 Save modes…")
+        self.b_save.setToolTip("Save frequencies, damping and mode shapes as JSON, CSV and UFF 55")
+        self.b_save.clicked.connect(self._save)
+        self.hint = QLabel(wordWrap=True)
+
+        self.p_shape = pg.PlotWidget()
+        self.p_shape.setMinimumHeight(110)
+        self.p_shape.setMaximumHeight(170)
+        self.p_shape.setMouseEnabled(x=False, y=False)
+        self.p_shape.setMenuEnabled(False)
+        self.p_shape.hideButtons()
+        self.p_shape.setYRange(-1.05, 1.05)
+        self.p_shape.showGrid(y=True, alpha=0.3)
+        self.p_shape.getAxis("left").setWidth(34)
+        self.p_shape.setToolTip("Mode shape of the selected mode: real part at every response, largest = ±1 "
+                                "(per unit when units are mixed)")
+        self.bars = pg.BarGraphItem(x=[0], height=[0], width=0.6, brush=pg.mkBrush(C.blue), pen=pg.mkPen(None))
+        self.p_shape.addItem(self.bars)
+
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 4, 0)
+        v.addLayout(form)
+        v.addWidget(self.table, 1)
+        v.addLayout(self._row(self.b_del, self.b_clear, self.b_save))
+        v.addWidget(self.hint)
+        v.addWidget(self.p_shape)
+        w.setMinimumWidth(300)
+        return w
+
+    def _build_plots(self) -> QWidget:
+        # ---------------- MIF + stabilization diagram
+        self.p_mif = pg.PlotWidget()
+        pi = self.p_mif.getPlotItem()
+        pi.setMouseEnabled(x=True, y=False)                 # wheel and drag work along the frequency axis
+        pi.vb.setAutoVisible(y=True)
+        self.region = pg.LinearRegionItem(brush=self._tint(C.blue, 26), hoverBrush=self._tint(C.blue, 26),
+                                          pen=pg.mkPen(C.blue, width=3), hoverPen=pg.mkPen(C.orange, width=5))
+        self.region.movable = False                         # the lines move, the area between them pans
+        self.region.setZValue(-10)
+        self.region.sigRegionChanged.connect(self._band_dragged)
+        self.region.sigRegionChangeFinished.connect(self._band_changed)
+        self.p_mif.addItem(self.region, ignoreBounds=True)
+        self.vb2 = pg.ViewBox(enableMenu=False)             # poles: frequency vs. model order
+        self.vb2.setZValue(-200)                            # below the main view, which gets the mouse
+        self.vb2.setXLink(pi.vb)
+        pi.scene().addItem(self.vb2)
+        pi.vb.sigResized.connect(self._sync_views)
+        right = pi.getAxis("right")
+        right.linkToView(self.vb2)
+        right.enableAutoSIPrefix(False)
+        self.mif_curves: List[pg.PlotDataItem] = []
+        kw = dict(pen=None, symbolBrush=None, pxMode=True)
+        self.pole_items = {
+            modal.UNSTABLE: pg.PlotDataItem([], [], symbol="x", symbolSize=6, symbolPen=pg.mkPen(C.muted), **kw),
+            modal.FREQ_STABLE: pg.PlotDataItem([], [], symbol="t1", symbolSize=8, symbolPen=pg.mkPen(C.amber), **kw),
+            modal.STABLE: pg.PlotDataItem([], [], symbol="o", symbolSize=9, symbolPen=pg.mkPen(C.ok, width=1.5), **kw)}
+        self.pick_item = pg.PlotDataItem([], [], pen=None, symbol="d", symbolSize=15, symbolPen=pg.mkPen(C.plot_bg),
+                                         symbolBrush=pg.mkBrush(C.red))
+        self.hover_item = pg.PlotDataItem([], [], pen=None, symbol="o", symbolSize=19, symbolBrush=None,
+                                          symbolPen=pg.mkPen(C.red, width=2))
+        for it in (*self.pole_items.values(), self.pick_item, self.hover_item):
+            self.vb2.addItem(it)
+        self.vb2.setMouseEnabled(x=False, y=False)
+        pi.scene().sigMouseMoved.connect(self._mouse_moved)
+        pi.scene().sigMouseClicked.connect(self._mouse_clicked)
+
+        # ---------------- measured and synthesized FRF
+        self.p_mag, self.p_ph = pg.PlotWidget(), pg.PlotWidget()
+        self.p_mag.setLogMode(y=True)
+        self.p_mag.getPlotItem().vb.setAutoVisible(y=True)
+        self.p_ph.setLabel("left", "Phase", "°")
+        self.p_ph.setYRange(-180, 180)
+        self.p_ph.getAxis("left").setTicks([[(a, f"{a}") for a in (-180, -90, 0, 90, 180)]])
+        self.p_ph.setLabel("bottom", "Frequency", "Hz")
+        self.p_mag.addLegend(offset=(-10, 10))
+        self.c_mag = self.p_mag.plot(pen=pg.mkPen(C.blue, width=1.5), name="measured")
+        self.c_mag_s = self.p_mag.plot(pen=pg.mkPen(C.red, width=2, style=Qt.DashLine), name="synthesized")
+        self.c_ph = self.p_ph.plot(pen=pg.mkPen(C.blue, width=1.2))
+        self.c_ph_s = self.p_ph.plot(pen=pg.mkPen(C.red, width=2, style=Qt.DashLine))
+        for c in (self.c_mag_s, self.c_ph_s):
+            c.opts["connect"] = "finite"
+        self.mode_lines: List[tuple] = []                   # (plot, InfiniteLine, pick number)
+        for p in (self.p_mif, self.p_mag, self.p_ph):
+            p.showGrid(x=True, y=True, alpha=0.3)
+            p.getAxis("bottom").enableAutoSIPrefix(False)
+            p.getAxis("left").enableAutoSIPrefix(False)
+            p.getAxis("left").setWidth(AXIS_W)
+            p.getPlotItem().showAxis("right")
+            p.getAxis("right").setWidth(RIGHT_W)
+            p.getAxis("right").setStyle(showValues=False)
+        for p in (self.p_mag, self.p_ph):
+            p.setXLink(self.p_mif)
+        self.p_mag.getAxis("bottom").setStyle(showValues=False)     # same axis as the phase plot below
+        self.p_mif.hideButtons()
+
+        # ---------------- headers
+        self.mif_group = QButtonGroup(self)
+        h1 = QHBoxLayout()
+        seg = QHBoxLayout()
+        seg.setSpacing(0)
+        for i, (k, tip) in enumerate(modal.MIFS.items()):
+            b = QToolButton(text=k, checkable=True)
+            b.setToolTip(tip)
+            b.setStyleSheet("QToolButton { padding: 4px 11px; border: 1px solid palette(mid); font-weight: bold }"
+                            "QToolButton:checked { background: palette(highlight); color: palette(highlighted-text) }")
+            self.mif_group.addButton(b, i)
+            seg.addWidget(b)
+        self.mif_group.button(0).setChecked(True)
+        self.mif_group.idClicked.connect(self._draw_mif)
+        self.info = QLabel()
+        self.info.setMinimumWidth(50)
+        b_band, b_full = QPushButton("Zoom to band"), QPushButton("Full range")
+        b_band.clicked.connect(self._zoom_band)
+        b_full.clicked.connect(self._zoom_full)
+        exp = QPushButton("📷 Export image…")
+        exp.clicked.connect(lambda: export_dialog(self, self.plots, self._default_path("modal_fit") + ".png"))
+        h1.addLayout(seg)
+        h1.addSpacing(8)
+        h1.addWidget(self.info, 1)
+        for b in (b_band, b_full, exp):
+            h1.addWidget(b)
+
+        self.resp_sel, self.ref_sel = QComboBox(), QComboBox()
+        self.resp_sel.currentIndexChanged.connect(self._draw_frf)
+        self.ref_sel.currentIndexChanged.connect(self._draw_frf)
+        prev, nxt = QToolButton(text="◀"), QToolButton(text="▶")
+        prev.setToolTip("Previous response")
+        nxt.setToolTip("Next response")
+        prev.clicked.connect(lambda: self._step_response(-1))
+        nxt.clicked.connect(lambda: self._step_response(1))
+        self.ref_label = QLabel(" / ")
+        self.quality = QLabel()
+        h2 = QHBoxLayout()
+        h2.addWidget(QLabel("<b>FRF</b>"))
+        h2.addWidget(prev)
+        h2.addWidget(self.resp_sel, 1)
+        h2.addWidget(nxt)
+        h2.addWidget(self.ref_label)
+        h2.addWidget(self.ref_sel, 1)
+        h2.addWidget(self.quality, 2)
+        low = QWidget()
+        lv = QVBoxLayout(low)
+        lv.setContentsMargins(0, 2, 0, 0)
+        lv.addLayout(h2)
+        inner = QSplitter(Qt.Vertical)
+        inner.addWidget(self.p_mag)
+        inner.addWidget(self.p_ph)
+        inner.setSizes([210, 140])
+        lv.addWidget(inner, 1)
+        self.plots = QSplitter(Qt.Vertical)
+        self.plots.addWidget(self.p_mif)
+        self.plots.addWidget(low)
+        self.plots.setSizes([420, 370])
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.addLayout(h1)
+        v.addWidget(self.plots, 1)
+        self._ready_widgets = [self.region, *self.mif_group.buttons(), b_band, b_full, exp, prev, nxt, self.stab,
+                               self.f_lo, self.f_hi, self.est, self.resp_btn, self.resp_sel, self.ref_sel]
+        return w
+
+    @staticmethod
+    def _tint(color: str, alpha: int):
+        q = QColor(color)
+        q.setAlpha(alpha)
+        return pg.mkBrush(q)
+
+    def _set_ready(self, on: bool):
+        for w in self._ready_widgets:
+            w.setVisible(on) if w is self.region else w.setEnabled(on)
+
+    # ------------------------------------------------------------------ choosing the data set
+    def _browse(self):
+        d = QFileDialog.getExistingDirectory(self, "Results folder", self.folder.text() or os.getcwd())
+        if d:
+            self.open_folder(d)
+
+    def _browse_uff(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Open FRFs", self.folder.text(),
+                                           "Universal files (*.uff *.unv *.uf);;All files (*)")
+        if p:
+            self.open_uff(p)
+
+    def open_folder(self, folder: str):
+        self.folder.setText(folder)
+        self.rescan()
+
+    def offer_run(self, folder: str):
+        """A folder to open the next time the tab is shown, unless modes are being picked here."""
+        self._pending = folder
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        folder, self._pending = self._pending, ""
+        if folder and not self.picks and os.path.isdir(folder):
+            QTimer.singleShot(0, lambda: self.open_folder(folder))
+
+    def rescan(self):
+        runs = [r for r in find_runs(self.folder.text().strip()) if detect_suite(r) in ("random", "stepped")]
+        self.run_sel.blockSignals(True)
+        self.run_sel.clear()
+        for r in runs:
+            self.run_sel.addItem(f"[{detect_suite(r)}] {os.path.basename(os.path.normpath(r))}", r)
+        self.run_sel.blockSignals(False)
+        if runs:
+            self._load_selected()
+        else:
+            self._no_data("No runs with FRFs here. Modal fitting needs random or stepped-sine runs, or a UFF file.")
+
+    def open_uff(self, path: str):
+        self.run_sel.blockSignals(True)
+        if self.run_sel.findData(path) < 0:
+            self.run_sel.addItem(f"[UFF] {os.path.basename(path)}", path)
+        self.run_sel.setCurrentIndex(self.run_sel.findData(path))
+        self.run_sel.blockSignals(False)
+        self._load_selected()
+
+    def _load_selected(self, *_):
+        path = self.run_sel.currentData()
+        if not path:
+            return
+        QGuiApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            data = modal.load_run(scan_run(path)) if os.path.isdir(path) else modal.load_uff(path)
+        except Exception as e:
+            self._no_data(f"{os.path.basename(os.path.normpath(path))}: {e}")
+            return
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+        self._set_data(path, data)
+
+    def _stash_picks(self):
+        if self._key:
+            self._stash[self._key] = self.picks
+
+    def _no_data(self, why: str):
+        self._stash_picks()
+        self._key, self.data, self.poles, self.fit, self.picks = "", None, None, None, []
+        self.stab.setChecked(False)
+        for c in (self.c_mag, self.c_ph, *self.mif_curves):
+            c.setData([], [])
+        self.quality.setText("")
+        self._set_ready(False)
+        self._draw_poles()
+        self._show_modes()
+        self._message(f"<span style='color:{C.red}'>{why}</span>")
+
+    def _set_data(self, key: str, data: modal.FRFData):
+        self._stash_picks()
+        self._key, self.data, self.poles = key, data, None
+        self.picks = self._stash.get(key, [])
+        cur = self.est.currentText()
+        self.est.blockSignals(True)
+        self.est.clear()
+        self.est.addItems(list(data.H))
+        self.est.setCurrentText(cur)
+        self.est.blockSignals(False)
+        self._fill_responses()
+        for combo, rows in ((self.resp_sel, data.responses), (self.ref_sel, data.references)):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems([f"{r['name']} ({modal.dof(r)})" for r in rows])
+            combo.blockSignals(False)
+        multi = len(data.references) > 1
+        self.ref_sel.setVisible(multi)
+        self.ref_label.setVisible(multi)
+        # band: the picks' last one, else the run's excitation band inside the measured range
+        f = data.freqs
+        lo, hi = self.picks[-1]["band"] if self.picks else (data.band or (f[0], f[-1]))
+        lo, hi = max(lo, f[0]), min(hi, f[-1])
+        if hi <= lo:
+            lo, hi = f[0], f[-1]
+        self.region.blockSignals(True)
+        self.region.setBounds((f[0], f[-1]))
+        self.region.setRegion((lo, hi))
+        self.region.blockSignals(False)
+        self._set_ready(True)
+        self._spins_from_region()
+        self._draw_poles()
+        self._data_changed()
+        self._zoom_band()
+
+    def _fill_responses(self):
+        """Checkable list; by default the largest group of responses with the same units."""
+        self.resp_menu.clear()
+        units = [r["units"] for r in self.data.responses]
+        main = max(dict.fromkeys(units), key=units.count)
+        for r in self.data.responses:
+            a = QAction(f"{r['name']} ({modal.dof(r)})  [{r['units']}]", self.resp_menu, checkable=True)
+            a.setChecked(r["units"] == main)
+            a.toggled.connect(self._responses_toggled)
+            self.resp_menu.addAction(a)
+        if len(units) > 1:
+            self.resp_menu.addSeparator()
+            self.resp_menu.addAction("All", lambda: self._check_responses(True))
+
+    def _check_responses(self, on: bool):
+        for a in self._resp_actions():
+            a.blockSignals(True)
+            a.setChecked(on)
+            a.blockSignals(False)
+        self._data_changed()
+
+    def _resp_actions(self):
+        return self.resp_menu.actions()[:len(self.data.responses)]
+
+    def _responses_toggled(self, on: bool):
+        if not on and not any(a.isChecked() for a in self._resp_actions()):
+            self.sender().setChecked(True)              # keep at least one
+            return
+        self._data_changed()
+
+    def _data_changed(self, *_):
+        """Another data set, estimator, response selection or FRF type."""
+        if self.data is None:
+            return
+        idx = [i for i, a in enumerate(self._resp_actions()) if a.isChecked()]
+        self.idx = np.array(idx)
+        self.resp_btn.setText(f"{len(idx)} of {len(self.data.responses)} responses ")
+        self.H = self.data.H[self.est.currentText()][idx]
+        self.deriv = self.data.derivatives(TYPES[self.frf_type.currentText()])[idx]
+        self.resp = [self.data.responses[i] for i in idx]
+        self.Hb = modal.balance(self.H, [r["units"] for r in self.resp])
+        self.fit = None                                 # belongs to the previous data
+        self._draw_mif()
+        self._update_fit()
+        self._refit()
+        self._message()
+
+    # ------------------------------------------------------------------ frequency band
+    def band(self):
+        return tuple(float(x) for x in self.region.getRegion())
+
+    def _spins_from_region(self):
+        for s, v in zip((self.f_lo, self.f_hi), self.band()):
+            s.blockSignals(True)
+            s.setValue(v)
+            s.blockSignals(False)
+
+    def _band_dragged(self):
+        self._spins_from_region()
+
+    def _band_from_spins(self, *_):
+        if self.data is None:
+            return
+        lo, hi, (a, b), f = self.f_lo.value(), self.f_hi.value(), self.band(), self.data.freqs
+        if lo >= hi:                                    # one limit was moved past the other: shift the band
+            lo, hi = (lo, lo + b - a) if self.sender() is self.f_lo else (hi - (b - a), hi)
+        lo, hi = max(lo, f[0]), min(hi, f[-1])
+        if lo < hi:
+            self.region.setRegion((lo, hi))
+        self._spins_from_region()
+
+    def _band_changed(self):
+        if self.data is None:
+            return
+        self._adopt_band()
+        self._update_fit()
+        self._refit()
+
+    def _adopt_band(self):
+        """Modes inside the current band are fitted over it; the others keep the band they were picked in."""
+        b = self.band()
+        for q in self.picks:
+            if b[0] <= q["f"] <= b[1]:
+                q["band"] = b
+
+    def _zoom_band(self):
+        self.p_mif.setXRange(*self.band(), padding=0.06)
+
+    def _zoom_full(self):
+        if self.data is not None:
+            self.p_mif.setXRange(self.data.freqs[0], self.data.freqs[-1], padding=0.02)
+
+    def _sync_views(self):
+        vb = self.p_mif.getPlotItem().vb
+        self.vb2.setGeometry(vb.sceneBoundingRect())
+        self.vb2.linkedViewChanged(vb, self.vb2.XAxis)
+
+    # ------------------------------------------------------------------ stabilization diagram
+    def _stab_toggled(self, on: bool):
+        ax = self.p_mif.getAxis("right")
+        ax.setStyle(showValues=on)
+        ax.setLabel("Model order" if on else "")
+        ax.setWidth(RIGHT_W)
+        if on:
+            self._start_job()
+        self._draw_poles()
+        self._message()
+
+    def _refit(self, *_):
+        if self.data is not None and self.stab.isChecked():
+            self._timer.start()
+
+    def _start_job(self):
+        if self.data is None or not self.stab.isChecked():
+            return
+        if self._busy:                                  # run again with the newest settings
+            self._again = True
+            return
+        self._busy, self._again = True, False
+        self._job_key = self._key
+        self._job_method = self.method.currentText()
+        self._job = _PoleJob(dict(freqs=self.data.freqs, H=self.Hb, deriv=self.deriv, band=self.band(),
+                                  max_order=self.max_order.value(), step=self.step.value(),
+                                  method=modal.METHODS[self._job_method], f_tol=self.f_tol.value() / 100,
+                                  z_tol=self.z_tol.value() / 100))
+        self._job.setAutoDelete(False)
+        self._job.signals.done.connect(self._job_done, Qt.QueuedConnection)
+        self._message("Fitting poles…")
+        self._pool.start(self._job)
+
+    def _job_done(self, res):
+        self._busy = False
+        if self._again or self._job_key != self._key:   # outdated: settings or data set changed meanwhile
+            self._start_job()
+            return
+        failed = isinstance(res, Exception)
+        self.poles = None if failed else res
+        self.poles_method = self._job_method
+        self._draw_poles()
+        self._message(f"<span style='color:{C.red}'>{res}</span>" if failed else "")
+
+    def shutdown(self):
+        """Wait for a running pole fit (called when the app closes)."""
+        self._again = False
+        self._timer.stop()
+        self._pool.waitForDone(10000)
+
+    def _draw_poles(self, *_):
+        self._hover = None
+        self.hover_item.setData([], [])
+        on = self.stab.isChecked() and self.poles is not None
+        if on:
+            p = self.poles
+            self.vis = np.flatnonzero((p.zeta * 100 <= self.z_max.value())
+                                      & ((p.status == modal.STABLE) | self.show_unstable.isChecked()))
+        else:
+            self.vis = np.zeros(0, int)
+        for st, item in self.pole_items.items():
+            i = self.vis[self.poles.status[self.vis] == st] if on else []
+            item.setData(self.poles.f[i], self.poles.order[i].astype(float)) if len(i) else item.setData([], [])
+        # picked poles stay visible on the diagram, also those from other bands or settings
+        show = self.picks if self.stab.isChecked() else []
+        self.pick_item.setData([q["f"] for q in show], [float(q["order"]) for q in show])
+        top = max([self.max_order.value(), *(q["order"] for q in show)])
+        self.vb2.setYRange(0, 1.06 * top, padding=0)
+        self._sync_views()
+
+    # ------------------------------------------------------------------ picking
+    def _nearest(self, scene_pos) -> Optional[tuple]:
+        vb = self.p_mif.getPlotItem().vb
+        rect = vb.sceneBoundingRect()
+        if not self.stab.isChecked() or not rect.contains(scene_pos):
+            return None
+        (x0, x1), (y0, y1) = self.vb2.viewRange()
+
+        def closest(f, o):
+            if not len(f):
+                return None
+            dx = rect.left() + (np.asarray(f) - x0) / (x1 - x0) * rect.width() - scene_pos.x()
+            dy = rect.bottom() - (np.asarray(o, float) - y0) / (y1 - y0) * rect.height() - scene_pos.y()
+            d = np.hypot(dx, dy)
+            i = int(np.argmin(d))
+            return (float(d[i]), i) if d[i] <= PICK_RADIUS else None
+        a = closest([q["f"] for q in self.picks], [q["order"] for q in self.picks])
+        b = closest(self.poles.f[self.vis], self.poles.order[self.vis]) if self.vis.size else None
+        if a and (b is None or a[0] <= b[0] + 1.0):         # a picked pole lies on top of its own marker
+            return "pick", a[1]
+        return ("pole", int(self.vis[b[1]])) if b else None
+
+    def _mouse_moved(self, pos):
+        hit = self._nearest(pos)
+        if hit == self._hover:
+            return
+        self._hover = hit
+        if hit is None:
+            self.hover_item.setData([], [])
+            self.p_mif.setCursor(Qt.ArrowCursor)
+            self._message()
+            return
+        if hit[0] == "pick":
+            q = self.picks[hit[1]]
+            f, z, o, what = q["f"], q["zeta"], q["order"], f"mode {hit[1] + 1}, click to remove"
+        else:
+            p, i = self.poles, hit[1]
+            f, z, o = p.f[i], p.zeta[i], p.order[i]
+            what = ("not stable", "frequency stable", "stable")[p.status[i]] + ", click to pick"
+        self.hover_item.setData([f], [float(o)])
+        self.p_mif.setCursor(Qt.PointingHandCursor)
+        self.info.setText(f"<b>{f:.3f} Hz</b> · ζ = <b>{100 * z:.3f} %</b> · order {o} · {what}")
+
+    def _mouse_clicked(self, ev):
+        hit = self._nearest(ev.scenePos()) if ev.button() == Qt.LeftButton else None
+        if hit is not None:
+            ev.accept()
+            self._toggle(hit)
+            self._mouse_moved(ev.scenePos())                # the pole under the mouse changed its state
+
+    def _toggle(self, hit: tuple):
+        if hit[0] == "pick":
+            self._remove(hit[1])
+            return
+        p, i = self.poles, hit[1]
+        q = {"f": float(p.f[i]), "zeta": float(p.zeta[i]), "L": p.L[i].copy(), "order": int(p.order[i]),
+             "method": self.poles_method, "band": self.band()}
+        if any(_same(q, x) for x in self.picks):
+            return
+        self.picks.append(q)
+        self.picks.sort(key=lambda x: x["f"])
+        self._adopt_band()
+        self._picks_changed(select=self.picks.index(q))
+
+    def _remove(self, i: int):
+        del self.picks[i]
+        self._picks_changed(select=min(i, len(self.picks) - 1))
+
+    def _remove_selected(self):
+        r = self.table.currentRow()
+        if 0 <= r < len(self.picks):
+            self._remove(r)
+
+    def _clear(self):
+        self.picks.clear()
+        self._picks_changed()
+
+    def _picks_changed(self, select: int = -1):
+        self._draw_poles()
+        self._update_fit(select=select)
+
+    # ------------------------------------------------------------------ mode shapes and synthesis
+    def _update_fit(self, *_, select: Optional[int] = None):
+        if self.data is None:
+            return
+        self.fit = None
+        err = ""
+        if self.picks:
+            q = self.picks
+            try:
+                self.fit = modal.fit_modes(self.data.freqs, self.H, self.deriv, [x["f"] for x in q],
+                                           [x["zeta"] for x in q], [x["L"] for x in q], [x["band"] for x in q],
+                                           self.resp, self.data.references, self.shape_type.currentIndex() == 1,
+                                           self.res_lo.isChecked(), self.res_hi.isChecked())
+            except Exception as e:
+                err = f"<span style='color:{C.red}'>Shape fit failed: {e}</span>"
+        self._draw_mif_synth()
+        self._draw_frf()
+        self._show_modes(select, err)
+
+    def _twins(self) -> str:
+        """Two picks that look like the same mode at two orders."""
+        for i, (a, b) in enumerate(zip(self.picks, self.picks[1:])):
+            if (abs(a["f"] - b["f"]) < 0.5 * a["zeta"] * a["f"] and abs(a["zeta"] - b["zeta"]) < 0.3 * a["zeta"]
+                    and abs(np.vdot(a["L"], b["L"])) ** 2 > 0.9):
+                return (f"<span style='color:{C.orange}'>Modes {i + 1} and {i + 2} look like the same mode picked "
+                        "twice.</span>")
+        return ""
+
+    def _show_modes(self, select: Optional[int] = None, err: str = ""):
+        t, n = self.table, len(self.picks)
+        cur = t.currentRow() if select is None else select
+        t.blockSignals(True)
+        t.setRowCount(n)
+        for r, q in enumerate(self.picks):
+            m = self.fit.mpc[r] if self.fit is not None else float("nan")
+            for c, txt in enumerate((f"{r + 1}", f"{q['f']:.3f}", f"{100 * q['zeta']:.3f}", f"{m:.3f}",
+                                     f"{q['order']}")):
+                it = QTableWidgetItem(txt)
+                it.setTextAlignment(Qt.AlignCenter)
+                t.setItem(r, c, it)
+        cur = max(0, min(cur, n - 1))
+        t.setCurrentCell(cur if n else -1, 0)
+        if n:
+            t.selectRow(cur)
+        t.blockSignals(False)
+        for b in (self.b_del, self.b_clear, self.b_save):
+            b.setEnabled(n > 0)
+        self.b_save.setEnabled(self.fit is not None)
+        note = err or self._twins()
+        if not note and self.fit is not None and not self.fit.scaled.all():
+            note = "No usable drive point: shapes of " + ("all modes" if not self.fit.scaled.any() else "some modes") \
+                   + " are scaled to a maximum of 1."
+        self.hint.setText(note)
+        self.hint.setVisible(bool(note))
+        self._draw_mode_lines()
+        self._mode_selected()
+
+    def _draw_mode_lines(self):
+        for p, ln, _ in self.mode_lines:
+            p.removeItem(ln)
+        self.mode_lines = []
+        for r, q in enumerate(self.picks):
+            for p in (self.p_mif, self.p_mag, self.p_ph):
+                kw = dict(label=f"{r + 1}", labelOpts={"position": 0.03, "color": C.red}) if p is self.p_mif else {}
+                ln = pg.InfiniteLine(q["f"], angle=90, pen=pg.mkPen(C.red, width=1, style=Qt.DotLine), **kw)
+                ln.setZValue(-5)
+                p.addItem(ln, ignoreBounds=True)
+                self.mode_lines.append((p, ln, r))
+
+    def _mode_selected(self):
+        r = self.table.currentRow()
+        for _, ln, k in self.mode_lines:
+            ln.setPen(pg.mkPen(C.red, width=2 if k == r else 1, style=Qt.SolidLine if k == r else Qt.DotLine))
+        ok = self.fit is not None and 0 <= r < len(self.picks)
+        self.p_shape.setVisible(ok)
+        if not ok:
+            return
+        phi = self.fit.shapes[:, r]
+        phi = np.real(phi * np.exp(-0.5j * np.angle(np.sum(phi ** 2))))      # best real line
+        units = np.array([x["units"] for x in self.resp])
+        for u in set(units):
+            phi[units == u] /= np.max(np.abs(phi[units == u])) or 1.0
+        x = np.arange(phi.size)
+        self.bars.setOpts(x=x, height=phi, width=0.6)
+        self.p_shape.setXRange(-0.6, phi.size - 0.4, padding=0)
+        every = max(1, int(np.ceil(phi.size / 9)))
+        self.p_shape.getAxis("bottom").setTicks([[(int(i), modal.dof(self.resp[i])) for i in x[::every]]])
+
+    # ------------------------------------------------------------------ drawing
+    def _mif_kind(self) -> str:
+        return self.mif_group.checkedButton().text()
+
+    @staticmethod
+    def _mif_floor(kind, v):
+        return np.maximum(v, 1e-6 * np.nanmax(v)) if kind in modal.LOG_MIFS else v
+
+    def _draw_mif(self, *_):
+        if self.data is None:
+            return
+        kind = self._mif_kind()
+        for c in self.mif_curves:
+            self.p_mif.removeItem(c)
+        self.mif_curves = []
+        self.p_mif.setLogMode(y=kind in modal.LOG_MIFS)
+        self.p_mif.getAxis("right").setLogMode(False, False)          # model order
+        curves = self._mif_floor(kind, modal.mif(kind, self.Hb, self.deriv))
+        cols = [C.blue, C.teal, C.purple, C.gray]
+        for i, y in enumerate(curves):
+            self.mif_curves.append(self.p_mif.plot(self.data.freqs, y, pen=pg.mkPen(cols[min(i, 3)], width=1.5)))
+        units = {r["units"] for r in self.resp} | {r["units"] for r in self.data.references}
+        u = "/".join([self.resp[0]["units"], self.data.references[0]["units"]]) if len(units) <= 2 else "scaled"
+        self.p_mif.setLabel("left", f"{kind}  [{u}]" if kind in modal.LOG_MIFS else kind)
+        self.p_mif.getPlotItem().enableAutoRange(axis=pg.ViewBox.YAxis)
+        self._draw_mif_synth()
+
+    def _draw_mif_synth(self):
+        """The indicator function of the synthesized FRFs, dashed, on top of the measured one."""
+        old = getattr(self, "mif_synth", [])
+        for c in old:
+            self.p_mif.removeItem(c)
+        self.mif_synth = []
+        if self.fit is None:
+            return
+        kind = self._mif_kind()
+        ok = np.isfinite(self.fit.synth[0, 0])
+        S = self.fit.synth[..., ok]
+        if len({r["units"] for r in self.resp}) > 1:         # the measured FRFs' scale factors
+            S = S * (np.abs(self.Hb).max(axis=(1, 2)) / np.abs(self.H).max(axis=(1, 2)))[:, None, None]
+        m = self._mif_floor(kind, modal.mif(kind, S, self.deriv))
+        for row in m:
+            y = np.full(ok.size, np.nan)
+            y[ok] = row
+            self.mif_synth.append(self.p_mif.plot(self.data.freqs, y, connect="finite",
+                                                  pen=pg.mkPen(C.red, width=1.5, style=Qt.DashLine)))
+
+    def _step_response(self, d: int):
+        n = self.resp_sel.count()
+        if n:
+            self.resp_sel.setCurrentIndex((self.resp_sel.currentIndex() + d) % n)
+
+    def _draw_frf(self, *_):
+        if self.data is None or self.resp_sel.currentIndex() < 0:
+            return
+        o, i, f = self.resp_sel.currentIndex(), max(0, self.ref_sel.currentIndex()), self.data.freqs
+        H = self.data.H[self.est.currentText()][o, i]
+        self.c_mag.setData(f, np.abs(H) + 1e-30)
+        self.c_ph.setData(f, np.degrees(np.angle(H)))
+        for c in (self.c_mag, self.c_ph):
+            c.setSymbol("o" if self.data.points else None)
+            c.setSymbolSize(4)
+            c.setSymbolBrush(C.blue)
+            c.setSymbolPen(None)
+        r, q = self.data.responses[o], self.data.references[i]
+        self.p_mag.setLabel("left", f"|{self.est.currentText()}|  [{r['units']}/{q['units']}]")
+        j = np.flatnonzero(self.idx == o)
+        if self.fit is not None and j.size:
+            S = self.fit.synth[j[0], i]
+            self.c_mag_s.setData(f, np.abs(S), connect="finite")
+            self.c_ph_s.setData(f, np.degrees(np.angle(S)), connect="finite")
+            self.quality.setText(f"Fit: <b>{100 * self.fit.quality[j[0], i]:.2f} %</b> this FRF · "
+                                 f"<b>{100 * self.fit.total:.2f} %</b> all")
+            self.quality.setToolTip("1 − Σ|measured − synthesized|² / Σ|measured|² over the fitted band(s)")
+        else:
+            self.c_mag_s.setData([], [])
+            self.c_ph_s.setData([], [])
+            self.quality.setText("This response is not part of the fit." if self.picks and not j.size else "")
+
+    def _message(self, text: str = ""):
+        """The line above the plot: the given text, or what to do next."""
+        if not text and self.data is not None:
+            if self._busy and self.stab.isChecked():
+                text = "Fitting poles…"
+            elif not self.stab.isChecked():
+                text = "Drag the two lines to choose the band, then switch on the stabilization diagram."
+            else:
+                text = (f"<span style='color:{C.ok}'>○</span> stable &nbsp; <span style='color:{C.amber}'>△</span> "
+                        f"frequency stable &nbsp; <span style='color:{C.muted}'>×</span> unstable &nbsp; "
+                        f"<span style='color:{C.red}'>◆</span> picked &nbsp;—&nbsp; click a pole to pick or remove it")
+            if self.data.note:
+                text += f" &nbsp; <span style='color:{C.orange}'>{self.data.note}</span>"
+        self.info.setText(text)
+
+    # ------------------------------------------------------------------ saving
+    def _default_path(self, what: str) -> str:
+        if self.data is None:
+            return what
+        return os.path.join(self.data.folder, f"{self.data.base}_{what}_{_dt.datetime.now():%Y%m%d_%H%M%S}")
+
+    def _save(self):
+        if self.fit is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save modes (JSON, with CSV and UFF next to it)",
+                                              self._default_path("modes") + ".json", "Modal model (*.json)")
+        if path:
+            self.save_to(path)
+
+    def save_to(self, path: str):
+        settings = {"frf_type": self.frf_type.currentText(), "real_modes": self.shape_type.currentIndex() == 1,
+                    "lower_residual": self.res_lo.isChecked(), "upper_residual": self.res_hi.isChecked()}
+        try:
+            files = modal.save_model(path, self.data, self.idx, self.est.currentText(), self.fit, self.picks, settings)
+        except Exception as e:
+            QMessageBox.critical(self, "Save modes", f"{type(e).__name__}: {e}")
+            return
+        self.hint.setText(f"<span style='color:{C.ok}'>Saved {len(self.picks)} mode(s): "
+                          f"{', '.join(os.path.basename(p) for p in files)}</span>")
+        self.hint.setToolTip(os.path.dirname(files[0]))
+        self.hint.setVisible(True)

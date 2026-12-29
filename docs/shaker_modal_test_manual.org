@@ -84,8 +84,8 @@ It offers four *excitation suites*:
 | Harmonic           | One base frequency with a list of harmonics (amplitude and phase each), fixed or controlled with a quasi-Newton (Broyden) controller | Time data only (TDMS), control log                                                 |
 | Phase Quadrature   | For each drive level the frequency is tracked to phase quadrature (or to maximum abs(H1), reference-free)              | Amplitude-dependent resonance (backbone), H1 at resonance, harmonics, time data    |
 
-** The four tabs
-The window has four tabs that follow the order of a test:
+** The five tabs
+The window has five tabs that follow the order of a test:
 1. *Channel Setup* --- one row per sensor (Section [[*Channel Setup]]).
 2. *Output Setup* --- the drive channel, the suite and its settings, block size and sampling rate,
    external trigger (Section [[*Output Setup: common settings]] and the suite chapters).
@@ -93,6 +93,8 @@ The window has four tabs that follow the order of a test:
    (Section [[*Measurement tab: common elements]]).
 4. *Data Viewer* --- open saved runs, look at FRFs, time data, harmonics, resonance curves, compare
    runs and re-process (Section [[*Data Viewer]]).
+5. *Modal Fitting* --- natural frequencies, damping and mode shapes from the FRFs of a run
+   (Section [[*Modal Fitting]]).
 
 The suite is chosen *only* on the Output Setup tab. The Measurement tab and the Data Viewer then
 show only what applies to that suite.
@@ -753,6 +755,55 @@ are drawn as lines, stepped-sine runs with markers at their frequencies, and pha
 squares joined in level order --- so the frequency vs |H1| of a phase-quadrature backbone can be
 compared directly with a stepped-sine or random FRF. Harmonic runs (no FRF) are not offered.
 
+* Modal Fitting
+#+CAPTION: Modal Fitting: band and stabilization diagram on the CMIF (top), measured and synthesized FRF (bottom), fit settings, picked modes and the shape of the selected mode (left).
+#+NAME: fig:modal
+#+ATTR_LATEX: :width \textwidth :placement [H]
+[[file:images/28_modal_fitting.png]]
+
+This tab ([[fig:modal]]) extracts natural frequencies, damping ratios and mode shapes from measured FRFs.
+Only *random* and *stepped-sine* runs are listed, because the other suites have no FRFs. *UFF file…*
+opens the FRFs (dataset 58) of any UFF file, also with several references.
+
+** Steps
+1. Choose the run, the estimator (H1/H2/Hv) and the responses to use. By default the largest group of
+   responses with the same units is ticked.
+2. Choose the indicator function: *CMIF* and *QMIF* peak at modes, *MMIF* and *NMIF* dip towards 0.
+3. Drag the two vertical lines to the band to fit, or type the limits. Dragging elsewhere pans, the wheel
+   zooms.
+4. Choose the fit method, the maximum order and its step, and switch on *Stabilization diagram*. It is
+   drawn on the same plot (right axis: model order) and follows every change of band and settings.
+5. Click a pole to pick it; click it again to remove it (or use /Remove/). The synthesized FRFs, the fit
+   quality and the table (f, ζ, modal phase collinearity MPC) are updated after every click.
+6. *Save modes…* writes the result.
+
+Picked modes are kept when the band moves, so a wide range can be fitted band by band. Modes inside the
+current band are fitted over it, the others over the band they were picked in; overlapping bands are
+merged, and separate bands are fitted independently.
+
+** Methods
+- *Polyreference LSCF (PolyMAX)*: clean diagrams and the usual first choice. Its damping tends low when
+  the FRFs are noisy.
+- *Rational fraction polynomial (RFP)*: a denominator common to all FRFs. The diagram is more scattered;
+  the damping is often better.
+- A pole is *stable* (green circle) if its frequency and damping changed by less than the limits under
+  /Stable if/ since the next lower order, and *frequency stable* (triangle) if only the frequency did.
+- *Shapes*: complex modes or real (normal) modes. The residuals represent the modes below (/low/) and
+  above (/high/) the band.
+- *FRF type* tells acceleration, velocity and displacement apart; /Auto/ reads it from the units.
+
+** Saved files (modal fitting)
+| File          | Content                                                                                      |
+|---------------+----------------------------------------------------------------------------------------------|
+| =<name>.json= | everything: source, settings, frequencies, damping, orders, MPC and complex shapes            |
+| =<name>.csv=  | one row per mode and response                                                                |
+| =<name>.uff=  | mode shapes as dataset 55 (motion responses, global X/Y/Z per node)                          |
+
+With a response at the node and axis of the reference (*drive point*), the shapes are mass-normalised in
+SI units (1/√kg). Without one the largest component is 1, and the tab says so.
+
+The algorithms follow SDynPy (Sandia National Laboratories, GPL v3).
+
 * Hardware notes
 - *Delta-sigma rates.* NI 9234/9232/9250/9235/9236/9260 support only discrete rates (master
   timebase ÷ 256 ÷ n). Modules in one task share one timebase. The NI 9234 (13.1072 MHz) and the NI
@@ -828,6 +879,7 @@ pymodalshaker/
   pq_suite.py        phase-quadrature suite: resonance tracking per level
   harmonics.py       Fourier-series decomposition (FFT lines and least squares)
   results.py         reading saved runs back (Data Viewer)
+  modal.py           modal fitting: indicator functions, pole solvers, mode shapes
   export.py          UFF 58 and TDMS writers
   gui/               PySide6 tabs and widgets
 #+end_example

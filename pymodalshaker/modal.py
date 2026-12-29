@@ -1,0 +1,573 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 The pymodalshaker authors
+# This file is part of pymodalshaker; see the LICENSE file for the full GPL v3 terms.
+#
+# The mode indicator functions, the polyreference LSCF pole solver with its stability check, and the
+# mode-shape fit with residuals follow the algorithms of SDynPy (sdynpy_data.py, sdynpy_polypy.py,
+# sdynpy_modeshape.py; https://github.com/sandialabs/sdynpy, GPL v3 or later), rewritten here for plain
+# NumPy arrays:
+#   Copyright 2022 National Technology & Engineering Solutions of Sandia, LLC (NTESS). Under the terms
+#   of Contract DE-NA0003525 with NTESS, the U.S. Government retains certain rights in this software.
+
+"""Experimental modal analysis of measured FRFs (Qt-free).
+
+1. ``load_run`` / ``load_uff``  FRF matrix H (n_resp, n_ref, nf) with node, direction and units
+2. ``mif``                      mode indicator functions: CMIF, QMIF, MMIF, NMIF
+3. ``stabilization``            poles for increasing model order, with their stability
+4. ``fit_modes``                mode shapes and synthesized FRFs for the chosen poles
+5. ``save_model``               JSON (everything), CSV (table) and UFF 55 (shapes)
+
+Time convention: H(jω) = Σ_r A_r L_rᵀ / (jω − p_r) + c.c. (receptance), p_r = −ζ_r ω_r + jω_r √(1−ζ_r²).
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from .config import DIRECTION_CODE
+from .results import _DIR_NAME, _type_from_spec, Run, can_recompute, channel_rows, recompute_frf
+
+ESTIMATORS = ("H1", "H2", "Hv")
+MIFS = {"CMIF": "Complex MIF: singular values of the FRF matrix. Peaks mark modes.",
+        "QMIF": "Quadrature MIF: singular values of the imaginary (quadrature) part of the FRFs. Peaks mark modes.",
+        "MMIF": "Multivariate MIF: in-phase over total response energy, minimised over the force pattern. "
+                "Dips towards 0 mark modes.",
+        "NMIF": "Normal MIF: in-phase over total response, summed over all FRFs. Dips towards 0 mark modes."}
+LOG_MIFS = ("CMIF", "QMIF")
+METHODS = {"Polyreference LSCF (PolyMAX)": "plscf", "Rational fraction polynomial (RFP)": "rfp"}
+UNSTABLE, FREQ_STABLE, STABLE = 0, 1, 2
+
+# unit -> (time derivatives of displacement, factor to SI)
+_UNITS = {"g": (2, 9.80665), "m/s²": (2, 1.0), "m/s^2": (2, 1.0), "m/s2": (2, 1.0), "mm/s²": (2, 1e-3),
+          "m/s": (1, 1.0), "mm/s": (1, 1e-3), "in/s": (1, 0.0254),
+          "m": (0, 1.0), "mm": (0, 1e-3), "µm": (0, 1e-6), "um": (0, 1e-6), "in": (0, 0.0254)}
+_FORCE = {"N": 1.0, "kN": 1e3, "lbf": 4.4482216152605}
+
+
+# ============================================================================= FRF data sets
+@dataclass
+class FRFData:
+    name: str
+    folder: str                         # where fits are saved by default
+    base: str
+    freqs: np.ndarray                   # (nf,) ascending, > 0
+    H: Dict[str, np.ndarray]            # estimator -> (n_resp, n_ref, nf) complex
+    responses: List[Dict]               # name, node, direction, units, sensor_type
+    references: List[Dict]
+    source: str = ""
+    points: bool = False                # stepped sine: draw markers
+    band: Optional[Tuple[float, float]] = None
+    note: str = ""
+
+    def derivatives(self, override: Optional[int] = None) -> np.ndarray:
+        """0/1/2 (displacement/velocity/acceleration) per response, from the units or `override`."""
+        out = []
+        for r in self.responses:
+            d = _UNITS.get(r["units"], (None,))[0]
+            if d is None:
+                d = 2 if r["sensor_type"].startswith("Accel") else 0
+            elif override is not None:
+                d = override
+            if override is not None and r["sensor_type"] in ("Voltage", "Custom"):
+                d = override
+            out.append(d)
+        return np.array(out, int)
+
+
+def dof(r: Dict) -> str:
+    return f"{r['node']}{r['direction']}"
+
+
+def _finish(H: Dict[str, np.ndarray], f: np.ndarray):
+    """Ascending, unique, positive frequencies where every estimator is finite."""
+    f, i = np.unique(np.asarray(f, float), return_index=True)
+    ok = f > 0
+    H = {k: v[..., i] for k, v in H.items()}
+    for v in H.values():
+        ok &= np.isfinite(v).all(axis=(0, 1))
+    if ok.sum() < 8:
+        raise ValueError("Too few FRF frequency lines for a modal fit.")
+    return {k: v[..., ok] for k, v in H.items()}, f[ok]
+
+
+def _from_sets(sets: Sequence[Dict]):
+    """UFF 58 sets -> (H (n_resp, n_ref, nf), f, responses, references, note)."""
+    sets = [s for s in sets if s.get("type") == 58 and np.iscomplexobj(s.get("data"))
+            and int(s.get("func_type", 0)) in (0, 4)]
+    if not sets:
+        raise ValueError("No FRFs (complex UFF dataset 58) in this file.")
+
+    def end(s, side):
+        ent = str(s.get(f"{side}_ent_name", "")).strip()
+        node, d = int(s.get(f"{side}_node", 0)), int(s.get(f"{side}_dir", 0))
+        ax, dflt = ("ordinate", 1) if side == "rsp" else ("orddenom", 13)
+        direction = _DIR_NAME.get(d, "")
+        name = ent if ent and ent.upper() != "NONE" else f"{node}{direction}"
+        units = str(s.get(f"{ax}_axis_units_lab", "")).strip()
+        return {"name": name, "node": node, "direction": direction, "units": "" if units.upper() == "NONE" else units,
+                "sensor_type": _type_from_spec(s.get(f"{ax}_spec_data_type", dflt))}
+
+    def x_key(s):
+        x = np.asarray(s["x"], float)
+        return x.size, float(f"{x[0]:.6g}"), float(f"{x[-1]:.6g}")
+    grid = Counter(x_key(s) for s in sets).most_common(1)[0][0]
+    resp, refs, cells = {}, {}, {}
+    for s in sets:
+        if x_key(s) != grid:
+            continue
+        o, i = end(s, "rsp"), end(s, "ref")
+        ko, ki = (o["name"], o["node"], o["direction"]), (i["name"], i["node"], i["direction"])
+        resp.setdefault(ko, o)
+        refs.setdefault(ki, i)
+        cells[ko, ki] = s
+    full = [o for o in resp if all((o, i) in cells for i in refs)]
+    if not full:
+        raise ValueError("The FRFs do not form a matrix: no response was measured for every reference.")
+    H = np.array([[np.asarray(cells[o, i]["data"], complex) for i in refs] for o in full])
+    f = np.asarray(cells[full[0], next(iter(refs))]["x"], float)
+    skipped = [n for n, k in (("response(s) without every reference", len(resp) - len(full)),
+                              ("FRF(s) on a different frequency grid", sum(x_key(s) != grid for s in sets))) if k]
+    note = "Skipped: " + ", ".join(skipped) + "." if skipped else ""
+    return H, f, [resp[o] for o in full], list(refs.values()), note
+
+
+def load_run(run: Run) -> FRFData:
+    """FRFs of a random or stepped-sine run: recomputed from the time data when stored (as in the
+    Data Viewer), else from its UFF files."""
+    from .results import band_of
+    if run.harmonic or run.pq:
+        raise ValueError("This run has no FRFs. Modal fitting needs a random or a stepped-sine run.")
+    note, H = "", {}
+    if can_recompute(run):
+        res, resp, ref = recompute_frf(run, channel_rows(run))
+        H = {k: getattr(res, k)[:, None, :] for k in ESTIMATORS}
+        f, refs, source = res.freqs, [ref], "recomputed from TDMS"
+    else:
+        for k in ESTIMATORS:
+            if run.uff_sets(k):
+                H[k], f, resp, refs, note = _from_sets(run.uff_sets(k))
+        source = "stored UFF files"
+        if not H:
+            raise ValueError("This run has no FRFs (neither time data nor H1/H2/Hv UFF files).")
+    H, f = _finish(H, f)
+    keys = ("name", "node", "direction", "units", "sensor_type")
+    return FRFData(run.name, run.folder, run.base or run.name, f, H, [{k: r[k] for k in keys} for r in resp],
+                   [{k: r[k] for k in keys} for r in refs], source, run.stepped, band_of(run), note)
+
+
+def load_uff(path: str) -> FRFData:
+    """Any UFF file with FRFs (dataset 58), one or several references."""
+    import pyuff
+    d = pyuff.UFF(path).read_sets()
+    H, f, resp, refs, note = _from_sets(d if isinstance(d, list) else [d])
+    H, f = _finish({"FRF": H}, f)
+    base = os.path.splitext(os.path.basename(path))[0]
+    df = np.diff(f)
+    return FRFData(base, os.path.dirname(os.path.abspath(path)), base, f, H, resp, refs, "UFF file",
+                   df.size > 0 and not np.allclose(df, df[0], rtol=1e-3), None, note)
+
+
+def balance(H: np.ndarray, units: Sequence[str]) -> np.ndarray:
+    """With responses in different units, scale each unit group to unit RMS, so that none dominates the
+    indicator functions and the pole fit only because of its units. One unit: H unchanged."""
+    if len(set(units)) < 2:
+        return H
+    H, u = H.copy(), np.array(units)
+    for x in set(units):
+        H[u == x] /= np.sqrt(np.mean(np.abs(H[u == x]) ** 2)) or 1.0
+    return H
+
+
+# ============================================================================= mode indicators
+def mif(kind: str, H: np.ndarray, deriv: np.ndarray) -> np.ndarray:
+    """(n_curves, nf) indicator function of H (n_resp, n_ref, nf)."""
+    X = np.moveaxis(H * (1j ** -deriv)[:, None, None], -1, 0)       # phase as for displacement
+    if kind in LOG_MIFS:
+        return np.linalg.svd(X if kind == "CMIF" else X.imag, compute_uv=False).T
+    if kind == "MMIF":
+        # eigenvalues of (ReᵀRe) v = λ (ReᵀRe + ImᵀIm) v = squared singular values of the upper part
+        # of the orthonormal basis of [Re; Im] (no explicit inverse)
+        q = np.linalg.qr(np.concatenate([X.real, X.imag], axis=1))[0]
+        return np.linalg.svd(q[:, :X.shape[1]], compute_uv=False)[:, ::-1].T ** 2
+    a = np.abs(X)
+    return (np.sum(a * np.abs(X.real), axis=(1, 2)) / (np.sum(a ** 2, axis=(1, 2)) + 1e-300))[None]
+
+
+# ============================================================================= pole solvers
+@dataclass
+class Poles:
+    """All poles of a stabilization diagram, one entry per pole."""
+    order: np.ndarray
+    f: np.ndarray                       # undamped natural frequency, Hz
+    zeta: np.ndarray
+    L: np.ndarray                       # (n, n_ref) participation, unit norm
+    status: np.ndarray                  # UNSTABLE / FREQ_STABLE / STABLE
+
+    @property
+    def size(self) -> int:
+        return self.f.size
+
+
+def model_orders(max_order: int, step: int) -> np.ndarray:
+    o = np.arange(step, max_order + 1, step)
+    return o[o >= 2]
+
+
+def _unit_rows(L: np.ndarray) -> np.ndarray:
+    """Unit norm, largest component real positive."""
+    L = L / (np.linalg.norm(L, axis=1, keepdims=True) + 1e-300)
+    big = np.take_along_axis(L, np.argmax(np.abs(L), axis=1)[:, None], axis=1)
+    return L * np.conj(big) / (np.abs(big) + 1e-300)
+
+
+def _reduced_normal(G: np.ndarray, W: np.ndarray, done: int, upto: int) -> None:
+    """Eliminate numerator coefficients done…upto−1: G −= Σ_outputs WᵀW over those rows."""
+    for k in range(done, upto):
+        G -= W[:, k].T @ W[:, k]
+
+
+def _solve_monic(M: np.ndarray, n: int, ni: int) -> np.ndarray:
+    """Denominator coefficients 0…n−1 (n·ni, ni) for a highest coefficient of I."""
+    A, B = M[:n * ni, :n * ni], M[:n * ni, n * ni:(n + 1) * ni]
+    try:
+        return -np.linalg.solve(A, B)
+    except np.linalg.LinAlgError:
+        return -np.linalg.lstsq(A, B, rcond=None)[0]
+
+
+def _plscf(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
+    """Polyreference least-squares complex frequency (right matrix-fraction model in
+    z = exp(−j(ω−ω₀)T), real coefficients). Yields (poles, L) per order."""
+    no, ni, nf = H.shape
+    P = int(orders[-1])
+    w0, T = w[0], np.pi / (w[-1] - w[0])
+    X = np.exp(-1j * np.outer(w - w0, T * np.arange(P + 1)))
+    R = np.real(X.conj().T @ X)
+    Lc = np.linalg.cholesky(R + 1e-13 * nf * np.eye(P + 1))
+    G = np.zeros(((P + 1) * ni,) * 2)
+    W = np.empty((no, P + 1, (P + 1) * ni))
+    for o in range(no):
+        Y = -(X[:, :, None] * H[o].T[:, None, :]).reshape(nf, -1)
+        G += np.real(Y.conj().T @ Y)
+        W[o] = np.linalg.solve(Lc, np.real(X.conj().T @ Y))   # leading rows are valid for every order
+    done = 0
+    for n in orders:
+        n = int(n)
+        _reduced_normal(G, W, done, n + 1)
+        done = n + 1
+        alpha = _solve_monic(G, n, ni)
+        C = np.zeros((n * ni, n * ni))
+        C[:-ni, ni:] = np.eye((n - 1) * ni)
+        C[-ni:] = -alpha.T
+        z, V = np.linalg.eig(C)
+        s = -np.log(z + 1e-300) / T
+        keep = (s.imag > 0) & (s.real < 0)
+        yield s[keep] + 1j * w0, V[-ni:, keep].T
+
+
+def _rfp(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
+    """Rational fraction polynomials in s = jω with real coefficients and a denominator common to all
+    FRFs, in a basis that is orthonormal on the measured lines (well conditioned at high order).
+    The roots are eigenvalues of the basis' recurrence matrix. Yields (poles, None) per order."""
+    no, ni, nf = H.shape
+    P, extra = int(orders[-1]), 2                              # two extra numerator terms: residuals
+    s = 1j * w / w[-1]
+    Q = np.zeros((nf, P + extra + 1), complex)
+    h = np.zeros((P + extra + 1, P + extra))
+    Q[:, 0] = 1 / np.sqrt(nf)
+    for k in range(P + extra):
+        v = s * Q[:, k]
+        for _ in range(2):                                     # twice: re-orthogonalisation
+            c = np.real(Q[:, :k + 1].conj().T @ v)
+            v = v - Q[:, :k + 1] @ c
+            h[:k + 1, k] += c
+        h[k + 1, k] = np.linalg.norm(v)
+        Q[:, k + 1] = v / h[k + 1, k]
+    G = np.zeros((P + 1, P + 1))
+    W = np.empty((no * ni, P + extra + 1, P + 1))
+    for j, Hj in enumerate(H.reshape(-1, nf)):
+        Y = Hj[:, None] * Q[:, :P + 1]
+        G += np.real(Y.conj().T @ Y)
+        W[j] = np.real(Q.conj().T @ Y)
+    done = 0
+    for n in orders:
+        n = int(n)
+        _reduced_normal(G, W, done, n + 1 + extra)
+        done = n + 1 + extra
+        c = _solve_monic(G, n, 1)[:, 0]
+        C = h[:n, :n].copy()
+        C[:, -1] -= h[n, n - 1] * c
+        p = np.linalg.eigvals(C) * w[-1]
+        yield p[(p.imag > 0) & (p.real < 0)], None
+
+
+def stabilization(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, band: Tuple[float, float], max_order: int,
+                  step: int, method: str = "plscf", f_tol: float = 0.01, z_tol: float = 0.05,
+                  mac_min: float = 0.95) -> Poles:
+    """Poles of every model order in `band`. A pole is compared with the closest one of the next lower
+    order: FREQ_STABLE if the frequency changed by less than f_tol (relative), STABLE if also the
+    damping changed by less than z_tol and, with several references, the participation agrees."""
+    sel = (freqs >= band[0]) & (freqs <= band[1])
+    nf, orders = int(sel.sum()), model_orders(max_order, step)
+    if not orders.size:
+        raise ValueError("The maximum order must be at least 2 and at least one step.")
+    if nf < orders[-1] + 4:
+        raise ValueError(f"The band has only {nf} frequency lines: widen it or lower the maximum order "
+                         f"(now {orders[-1]}).")
+    w, H = 2 * np.pi * freqs[sel], H[..., sel]
+    H = H * (1j * w) ** (2 - deriv)[:, None, None]             # fit all responses as acceleration
+    scale = np.sqrt(np.mean(np.abs(H) ** 2))
+    H = H / (scale or 1.0)
+    ni = H.shape[1]
+    out = {k: [] for k in ("order", "f", "zeta", "L", "status")}
+    last = None
+    for n, (p, L) in zip(orders, (_plscf if method == "plscf" else _rfp)(H, w, orders)):
+        f = np.abs(p) / (2 * np.pi)
+        keep = (f >= band[0]) & (f <= band[1])
+        p, f = p[keep], f[keep]
+        i = np.argsort(f)
+        p, f = p[i], f[i]
+        zeta = -p.real / np.abs(p)
+        if ni == 1:
+            L = np.ones((p.size, 1), complex)
+        elif L is not None:
+            L = _unit_rows(L[keep][i])
+        else:
+            L = _participation(H, w, p)
+        st = np.zeros(p.size, int)
+        if last is not None and last[0].size and p.size:
+            j = np.argmin(np.abs(f[:, None] - last[0]) / last[0], axis=1)
+            fs = np.abs(f - last[0][j]) / last[0][j] < f_tol
+            zs = np.abs(zeta - last[1][j]) < z_tol * last[1][j]
+            ms = np.abs(np.sum(L.conj() * last[2][j], axis=1)) ** 2 >= mac_min
+            st[fs] = FREQ_STABLE
+            st[fs & zs & ms] = STABLE
+        last = (f, zeta, L)
+        for k, v in zip(out, (np.full(p.size, n), f, zeta, L, st)):
+            out[k].append(v)
+    return Poles(**{k: np.concatenate(v) for k, v in out.items()})
+
+
+def _participation(H: np.ndarray, w: np.ndarray, p: np.ndarray) -> np.ndarray:
+    """Participation vectors for poles of a common-denominator model: dominant right singular vector of
+    each pole's least-squares residue matrix."""
+    no, ni, nf = H.shape
+    if not p.size:
+        return np.zeros((0, ni), complex)
+    K = _kernel(w, p, np.ones((p.size, 1)), 2, False, True, True)[0]
+    c = _lstsq(K, H.reshape(-1, nf).T)
+    R = (c[:p.size] + 1j * c[p.size:2 * p.size]).reshape(p.size, no, ni)
+    return _unit_rows(np.linalg.svd(R, full_matrices=False)[2][:, 0, :])
+
+
+# ============================================================================= mode shapes
+def _kernel(w, p, L, d: int, real_modes: bool, lower: bool, upper: bool) -> np.ndarray:
+    """(n_ref, nf, n_coef) complex; the coefficients are real numbers. Modes first (real modes: one
+    column each; complex: all real parts, then all imaginary parts), then the residuals."""
+    s = 1j * w
+    ni = L.shape[1]
+    if real_modes:
+        wr = np.abs(p)
+        g = L.T[:, None, :] / (wr ** 2 - w[:, None] ** 2 - 2 * s[:, None] * p.real)
+        cols = [g]
+    else:
+        a = L.T[:, None, :] / (s[:, None] - p)
+        b = L.conj().T[:, None, :] / (s[:, None] - p.conj())
+        cols = [a + b, 1j * (a - b)]
+    eye = np.eye(ni)[:, None, :]
+    for on, shape in ((lower, -1 / w ** 2), (upper, np.ones_like(w))):
+        if on:
+            r = shape[:, None] * eye
+            cols += [r, 1j * r]
+    return np.concatenate(cols, axis=2) * (s ** d)[:, None]
+
+
+def _lstsq(K: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Real least-squares solution of complex K x = B, columns scaled for conditioning."""
+    A = np.concatenate([K.real, K.imag])
+    n = np.linalg.norm(A, axis=0)
+    n[n == 0] = 1.0
+    return np.linalg.lstsq(A / n, np.concatenate([B.real, B.imag]), rcond=1e-10)[0] / n[:, None]
+
+
+def real_participation(L: np.ndarray) -> np.ndarray:
+    """Rotate every (complex) participation vector to its best real line and drop the rest."""
+    th = 0.5 * np.angle(np.sum(L ** 2, axis=1, keepdims=True))
+    return np.real(L * np.exp(-1j * th))
+
+
+@dataclass
+class Fit:
+    f: np.ndarray                       # (n,) Hz
+    zeta: np.ndarray
+    shapes: np.ndarray                  # (n_resp, n) SI-scaled; real modes: zero imaginary part
+    scaled: np.ndarray                  # (n,) bool: mass-normalised through a drive point
+    mpc: np.ndarray                     # (n,) modal phase collinearity, 0…1
+    synth: np.ndarray                   # (n_resp, n_ref, nf), NaN outside the fitted bands
+    quality: np.ndarray                 # (n_resp, n_ref) 1 − Σ|H−Ĥ|²/Σ|H|² over the fitted bands
+    total: float = float("nan")
+    bands: List[Tuple[float, float]] = field(default_factory=list)
+
+
+def merge_bands(bands: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    out: List[List[float]] = []
+    for a, b in sorted(bands):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [tuple(x) for x in out]
+
+
+def fit_modes(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L, bands, responses: List[Dict],
+              references: List[Dict], real_modes: bool = False, lower: bool = True, upper: bool = True) -> Fit:
+    """Least-squares mode shapes for the chosen poles (f, zeta, L (n, n_ref)). Each pole is fitted over
+    its own band; overlapping bands are merged and separate bands are fitted independently, each with
+    its own residuals."""
+    f, zeta = np.asarray(f, float), np.asarray(zeta, float)
+    n, (no, ni, nf) = f.size, H.shape
+    w_n = 2 * np.pi * f
+    p = w_n * (-zeta + 1j * np.sqrt(1 - zeta ** 2))
+    L = np.asarray(L, complex).reshape(n, ni)
+    if real_modes:
+        L = real_participation(L).astype(complex)
+    A = np.zeros((no, n), complex)
+    synth = np.full(H.shape, np.nan + 0j)
+    merged = merge_bands(bands)
+    for lo, hi in merged:
+        sel = (freqs >= lo) & (freqs <= hi)
+        m = np.array([lo <= b[0] and b[1] <= hi for b in bands])
+        if not sel.any():
+            continue
+        w, k = 2 * np.pi * freqs[sel], int(m.sum())
+        for d in np.unique(deriv):
+            o = np.flatnonzero(deriv == d)
+            K = _kernel(w, p[m], L[m], int(d), real_modes, lower, upper).reshape(ni * w.size, -1)
+            B = np.moveaxis(H[o][..., sel], 0, -1).reshape(ni * w.size, o.size)
+            c = _lstsq(K, B)
+            A[np.ix_(o, m)] = (c[:k] if real_modes else c[:k] + 1j * c[k:2 * k]).T
+            synth[np.ix_(o, np.arange(ni), sel)] = np.moveaxis((K @ c).reshape(ni, w.size, o.size), -1, 0)
+    ok = np.isfinite(synth[0, 0])
+    err = np.sum(np.abs(H[..., ok] - synth[..., ok]) ** 2, axis=-1)
+    ref = np.sum(np.abs(H[..., ok]) ** 2, axis=-1) + 1e-300
+    shapes, scaled = _scale(A, L, p, real_modes, responses, references)
+    return Fit(f, zeta, shapes, scaled, mpc(A), synth, 1 - err / ref, float(1 - np.mean(err / ref)), merged)
+
+
+def _scale(A, L, p, real_modes, responses, references):
+    """Mass-normalised shapes in SI units (φ in 1/√kg) through a drive point (response and reference at
+    the same node and axis); without a usable one, the largest component becomes 1."""
+    fr = np.array([_UNITS.get(r["units"], (0, 1.0))[1] for r in responses])
+    fi = np.array([_FORCE.get(r["units"], 1.0) for r in references])
+    A, Lsi = A * fr[:, None], L / fi
+    dps = [(o, i, 1 if r["direction"] == q["direction"] else -1)
+           for o, r in enumerate(responses) for i, q in enumerate(references)
+           if r["units"] in _UNITS and q["units"] in _FORCE and r["direction"] and q["direction"]
+           and r["node"] == q["node"] and r["direction"][1:] == q["direction"][1:]]
+    out, scaled = np.zeros_like(A), np.zeros(p.size, bool)
+    for r in range(p.size):
+        # φ_o φ_i: real modes A L; complex modes 2jω_d A L (equal for proportional damping)
+        g = 1.0 if real_modes else 2j * p[r].imag
+        v = [(sg * g * A[o, r] * Lsi[r, i], o, sg) for o, i, sg in dps]
+        v = max(v, key=lambda x: x[0].real, default=None)
+        if v is not None and v[0].real > 0 and v[0].real > abs(v[0].imag) and A[v[1], r] != 0:
+            out[:, r] = A[:, r] * v[2] * np.sqrt(v[0]) / A[v[1], r]
+            scaled[r] = True
+        else:
+            out[:, r] = A[:, r] / (A[np.argmax(np.abs(A[:, r])), r] or 1.0)
+    return out, scaled
+
+
+def mpc(A: np.ndarray) -> np.ndarray:
+    """Modal phase collinearity of every column: 1 = all points in or out of phase (a normal mode)."""
+    xx, yy, xy = np.sum(A.real ** 2, 0), np.sum(A.imag ** 2, 0), np.sum(A.real * A.imag, 0)
+    return ((xx - yy) ** 2 + 4 * xy ** 2) / ((xx + yy) ** 2 + 1e-300)
+
+
+# ============================================================================= saving
+def save_model(path: str, data: FRFData, resp_idx: Sequence[int], estimator: str, fit: Fit, poles: List[Dict],
+               settings: Dict) -> List[str]:
+    """Write <path>.json (complete, re-readable with load_model), .csv (one row per mode and response)
+    and .uff (mode shapes, dataset 55). Returns the files written."""
+    import datetime as _dt
+    from . import __version__
+    stem = os.path.splitext(path)[0]
+    resp = [data.responses[i] for i in resp_idx]
+    model = {
+        "format": "pymodalshaker modal model", "version": 1, "app_version": __version__,
+        "created": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "source": {"name": data.name, "folder": data.folder, "frfs": data.source, "estimator": estimator},
+        "settings": settings, "fit_quality": fit.total, "fitted_bands_Hz": fit.bands,
+        "scaling": "mass_normalized: shape in SI units, 1/sqrt(kg) for motion responses; otherwise the largest "
+                   "component is 1. Complex shapes satisfy phi_o*phi_i = 2j*w_d*residue.",
+        "responses": resp, "references": data.references,
+        "modes": [{"frequency_Hz": float(fit.f[r]), "damping_ratio": float(fit.zeta[r]), "mpc": float(fit.mpc[r]),
+                   "mass_normalized": bool(fit.scaled[r]), "method": q["method"], "order": int(q["order"]),
+                   "band_Hz": list(q["band"]), "shape_re": fit.shapes[:, r].real.tolist(),
+                   "shape_im": fit.shapes[:, r].imag.tolist()} for r, q in enumerate(poles)]}
+    files = [stem + ".json", stem + ".csv"]
+    with open(files[0], "w", encoding="utf-8") as fh:
+        json.dump(model, fh, indent=2, ensure_ascii=False)
+    with open(files[1], "w", newline="", encoding="utf-8") as fh:
+        wr = csv.writer(fh)
+        wr.writerow(["mode", "frequency_Hz", "damping_percent", "mpc", "mass_normalized", "response", "node",
+                     "direction", "shape_re", "shape_im", "shape_abs", "shape_phase_deg"])
+        for r in range(fit.f.size):
+            for o, q in enumerate(resp):
+                z = fit.shapes[o, r]
+                wr.writerow([r + 1, f"{fit.f[r]:.8g}", f"{100 * fit.zeta[r]:.6g}", f"{fit.mpc[r]:.5f}",
+                             int(fit.scaled[r]), q["name"], q["node"], q["direction"], f"{z.real:.8g}",
+                             f"{z.imag:.8g}", f"{abs(z):.8g}", f"{np.degrees(np.angle(z)):.5g}"])
+    if _write_uff55(stem + ".uff", fit, resp, bool(settings.get("real_modes")), data.name):
+        files.append(stem + ".uff")
+    return files
+
+
+def load_model(path: str) -> Dict:
+    """A saved modal model (JSON); adds 'shapes' (n_resp, n_modes) complex, 'f' and 'zeta' arrays."""
+    with open(path, encoding="utf-8") as fh:
+        m = json.load(fh)
+    m["shapes"] = np.array([np.array(q["shape_re"]) + 1j * np.array(q["shape_im"]) for q in m["modes"]]).T
+    m["f"] = np.array([q["frequency_Hz"] for q in m["modes"]])
+    m["zeta"] = np.array([q["damping_ratio"] for q in m["modes"]])
+    return m
+
+
+def _write_uff55(path: str, fit: Fit, resp: List[Dict], real_modes: bool, name: str) -> bool:
+    """Mode shapes of the motion responses, X/Y/Z per node in the global directions."""
+    import pyuff
+    use = [(o, r) for o, r in enumerate(resp) if r["direction"] in DIRECTION_CODE
+           and (r["units"] in _UNITS or r["sensor_type"].startswith("Accel"))]
+    if os.path.exists(path):
+        os.remove(path)
+    if not use:
+        return False
+    nodes = sorted({r["node"] for _, r in use})
+    sets = []
+    for k in range(fit.f.size):
+        v = np.zeros((3, len(nodes)), complex)
+        for o, r in use:
+            c = DIRECTION_CODE[r["direction"]]
+            v[abs(c) - 1, nodes.index(r["node"])] = np.sign(c) * fit.shapes[o, k]
+        wn, z = 2 * np.pi * fit.f[k], fit.zeta[k]
+        d = dict(type=55, id1=f"Mode {k + 1}: {fit.f[k]:.4f} Hz, {100 * z:.4f} % damping", id2=name[:80],
+                 id3="pymodalshaker modal fit", id4="", id5="", model_type=1, data_ch=2, spec_data_type=8,
+                 data_type=2 if real_modes else 5, n_data_per_node=3, load_case=1, mode_n=k + 1,
+                 node_nums=np.array(nodes))
+        if real_modes:
+            d.update(analysis_type=2, freq=fit.f[k], modal_m=1.0 if fit.scaled[k] else 0.0, modal_damp_vis=z,
+                     modal_damp_his=0.0, r1=v[0].real, r2=v[1].real, r3=v[2].real)
+        else:
+            p = wn * (-z + 1j * np.sqrt(1 - z ** 2))
+            a = 2j * p.imag if fit.scaled[k] else 0j
+            d.update(analysis_type=3, eig=p, modal_a=a, modal_b=-p * a, r1=v[0], r2=v[1], r3=v[2])
+        sets.append(d)
+    pyuff.UFF(path).write_sets(sets, mode="overwrite")
+    return True

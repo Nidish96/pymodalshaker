@@ -21,6 +21,7 @@ from ..config import SUITES, AppConfig, default_config
 from ..engine import Callbacks, MeasurementEngine
 from .channel_setup import ChannelTable
 from .measurement import MeasurementTab
+from .modal_fit import ModalFitTab
 from .output_setup import OutputSetup
 from .viewer import ViewerTab
 from . import theme
@@ -147,11 +148,13 @@ class MainWindow(QMainWindow):
         self.out = OutputSetup()
         self.meas = MeasurementTab()
         self.viewer = ViewerTab()
+        self.modal = ModalFitTab()
         self.tabs = QTabWidget()
         self.tabs.addTab(self.chan, "1 · Channel Setup")
         self.tabs.addTab(self.out, "2 · Output Setup")
         self.tabs.addTab(self.meas, "3 · Measurement")
         self.tabs.addTab(self.viewer, "4 · Data Viewer")
+        self.tabs.addTab(self.modal, "5 · Modal Fitting")
         self.tabs.setStyleSheet("QTabBar::tab { padding: 8px 18px; font-size: 10.5pt }")
         self.setCentralWidget(self.tabs)
 
@@ -514,6 +517,8 @@ class MainWindow(QMainWindow):
         if folder:
             self.meas.append_log(f"Files saved in: {folder}  (opened in the Data Viewer tab)")
             self.viewer.open_folder(folder)
+            if self.out.get_suite() in SUITES[:2]:          # random and stepped sine: runs with FRFs
+                self.modal.offer_run(folder)
         self.worker = None
 
     def _set_editing_enabled(self, on: bool):
@@ -537,5 +542,6 @@ class MainWindow(QMainWindow):
             self.worker.stop()
             self.thread.quit()
             self.thread.wait(15000)
+        self.modal.shutdown()
         self.settings.setValue("last_setup", self.gather_config().to_json())
         ev.accept()
