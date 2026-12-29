@@ -98,6 +98,7 @@ class ModeShapesTab(QWidget):
         self.setAcceptDrops(True)
         self._tick_boxes()
         source.fit_changed.connect(self._source_changed)
+        source.model_opened.connect(self._use_live)
         self._everything()
 
     # ------------------------------------------------------------------ construction

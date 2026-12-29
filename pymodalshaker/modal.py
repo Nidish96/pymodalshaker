@@ -25,6 +25,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -934,17 +935,19 @@ def mpc(A: np.ndarray) -> np.ndarray:
 
 # ============================================================================= saving
 def save_model(path: str, data: FRFData, resp_idx: Sequence[int], estimator: str, fit: Fit, poles: List[Dict],
-               settings: Dict) -> List[str]:
+               settings: Dict, path_of_data: str = "") -> List[str]:
     """Write <path>.json (complete, re-readable with load_model), .csv (one row per mode and response)
-    and .uff (mode shapes, dataset 55). Returns the files written."""
+    and .uff (mode shapes, dataset 55; <path>_modes.uff if <path>.uff holds anything else). Returns the files written."""
     import datetime as _dt
     from . import __version__
     stem = os.path.splitext(path)[0]
     resp = [aligned(data.responses[i]) for i in resp_idx]
     model = {
-        "format": "pymodalshaker modal model", "version": 2, "app_version": __version__,
+        "format": "pymodalshaker modal model", "version": 3, "app_version": __version__,
         "created": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "source": {"name": data.name, "folder": data.folder, "frfs": data.source, "estimator": estimator},
+        "source": {"name": data.name, "folder": data.folder, "frfs": data.source, "estimator": estimator,
+                   "path": os.path.abspath(path_of_data) if path_of_data else ""},
+        "channels": {"responses": data.responses, "references": data.references, "used": [int(i) for i in resp_idx]},
         "settings": settings, "fit_quality": fit.total, "fitted_bands_Hz": fit.bands,
         "scaling": "The rows of the shapes are the points (excitation: read at a force by reciprocity). "
                    "mass_normalized: shape in SI units, 1/sqrt(kg) for motion responses; otherwise the largest "
@@ -953,7 +956,8 @@ def save_model(path: str, data: FRFData, resp_idx: Sequence[int], estimator: str
         "points": fit.points, "responses": resp, "references": [aligned(r) for r in data.references],
         "modes": [{"frequency_Hz": float(fit.f[r]), "damping_ratio": float(fit.zeta[r]), "mpc": float(fit.mpc[r]),
                    "mass_normalized": bool(fit.scaled[r]), "method": q["method"], "order": int(q["order"]),
-                   "refined": bool(q.get("refined")),
+                   "refined": bool(q.get("refined")), "refined_from": q.get("refined"), "picked_Hz": float(q["f_pole"]),
+                   "participation_re": np.real(q["L"]).tolist(), "participation_im": np.imag(q["L"]).tolist(),
                    "band_Hz": list(q["band"]), "shape_re": fit.shapes[:, r].real.tolist(),
                    "shape_im": fit.shapes[:, r].imag.tolist()} for r, q in enumerate(poles)]}
     files = [stem + ".json", stem + ".csv"]
@@ -969,8 +973,11 @@ def save_model(path: str, data: FRFData, resp_idx: Sequence[int], estimator: str
                 wr.writerow([r + 1, f"{fit.f[r]:.8g}", f"{100 * fit.zeta[r]:.6g}", f"{fit.mpc[r]:.5f}",
                              int(fit.scaled[r]), q["name"], q["node"], q["direction"], f"{z.real:.8g}",
                              f"{z.imag:.8g}", f"{abs(z):.8g}", f"{np.degrees(np.angle(z)):.5g}"])
-    if _write_uff55(stem + ".uff", fit, fit.points, bool(settings.get("real_modes")), data.name):
-        files.append(stem + ".uff")
+    uff = stem + ".uff"
+    if not _replaceable(uff):                                  # e.g. saved under the name of the FRF file
+        uff = next(u for u in (f"{stem}_modes{k or ''}.uff" for k in range(1000)) if _replaceable(u))
+    if _write_uff55(uff, fit, fit.points, bool(settings.get("real_modes")), data.name):
+        files.append(uff)
     return files
 
 
@@ -983,6 +990,91 @@ def load_model(path: str) -> Dict:
     m["f"] = np.array([q["frequency_Hz"] for q in m["modes"]])
     m["zeta"] = np.array([q["damping_ratio"] for q in m["modes"]])
     return m
+
+
+def _replaceable(path: str) -> bool:
+    """No such file yet, or a UFF file that starts with mode shapes (dataset 55): never measured data."""
+    if not os.path.exists(path):
+        return True
+    with open(path, "rb") as fh:
+        head = fh.read(400).split()
+    return head[:2] == [b"-1", b"55"]
+
+
+def find_data(path: str, model: Dict) -> str:
+    """The run folder or UFF file a saved modal model was fitted to; '' if it is not found. Also looks next to
+    the model, in case both were moved."""
+    src, here = model.get("source", {}), os.path.dirname(os.path.abspath(path))
+    old = src.get("path", "")
+    if src.get("frfs") == "UFF file":
+        names = [re.split(r"[\\/]", old)[-1]] if old else [src.get("name", "") + e for e in (".uff", ".unv", ".uf")]
+        tries = [old] + [os.path.join(d, n) for d in (src.get("folder", ""), here) for n in names]
+        return next((t for t in tries if t and os.path.isfile(t)), "")
+    from .results import detect_suite
+    tries = [old, src.get("folder", ""), here]
+    return next((t for t in tries if t and os.path.isdir(t) and detect_suite(t) in ("random", "stepped")), "")
+
+
+def restore(model: Dict, data: FRFData) -> List[int]:
+    """Give `data` the labels of a saved modal model. Returns the responses that were fitted; raises
+    ValueError if the model belongs to other data."""
+    ch = model.get("channels")
+
+    def raw(r):                                                # as measured, see aligned()
+        r = {k: v for k, v in r.items() if k != "excitation"}
+        return dict(r, direction=r.pop("measured_direction", r["direction"]))
+    refs = ch["references"] if ch else [raw(r) for r in model["references"]]
+    resp = ch["responses"] if ch else [raw(r) for r in model["responses"]]
+    if len(refs) != len(data.references) or len(resp) > len(data.responses) or (ch and len(resp) != len(data.responses)):
+        raise ValueError(f"The modes were fitted to {len(resp)} responses and {len(refs)} references, but {data.name} has "
+                         f"{len(data.responses)} and {len(data.references)}.")
+    f = model["f"]
+    if f.size and (f.min() < data.freqs[0] or f.max() > data.freqs[-1]):
+        raise ValueError(f"The modes ({f.min():.4g}–{f.max():.4g} Hz) are outside the frequency range of {data.name}.")
+    if ch:
+        used = [int(i) for i in ch["used"]]
+    elif len(resp) == len(data.responses):
+        used = list(range(len(resp)))
+    else:                                                      # version 2 has only the fitted responses
+        names = [r["name"] for r in data.responses]
+        if any(names.count(r["name"]) != 1 for r in resp):
+            raise ValueError("The file does not say which of the responses were fitted (they were renamed).")
+        used = [names.index(r["name"]) for r in resp]
+        new = list(data.responses)
+        for i, r in zip(used, resp):
+            new[i] = r
+        resp = new
+    data.responses, data.references = [dict(r) for r in resp], [dict(r) for r in refs]
+    return used
+
+
+def saved_picks(model: Dict, H: np.ndarray, deriv: np.ndarray, freqs: np.ndarray, references: List[Dict]) -> List[Dict]:
+    """The picked poles of a saved modal model (see restore), to continue the fit. H: of the fitted responses."""
+    ni, modes = H.shape[1], model["modes"]
+    hammer = [k for k, r in enumerate(model["points"]) if r.get("excitation")]
+    if all("participation_re" in q for q in modes):
+        L = np.array([np.array(q["participation_re"]) + 1j * np.array(q["participation_im"]) for q in modes])
+    elif ni == 1:
+        L = np.ones((len(modes), 1), complex)
+    elif len(hammer) == ni:                                    # the shapes at the references are L, see _scale
+        L = _unit_rows(model["shapes"][hammer].T * np.array([sign(r) * _FORCE.get(r["units"], 1.0) for r in references]))
+    else:                                                      # version 2, several shakers: fit L again
+        L = np.zeros((len(modes), ni), complex)
+        p = 2 * np.pi * model["f"] * (-model["zeta"] + 1j * np.sqrt(1 - model["zeta"] ** 2))
+        w = 2 * np.pi * freqs
+        acc = H * (1j * w) ** (2 - deriv[:, None, None])
+        for lo, hi in merge_bands([tuple(q["band_Hz"]) for q in modes]):
+            m = np.array([lo <= q["band_Hz"][0] and q["band_Hz"][1] <= hi for q in modes])
+            sel = (freqs >= lo) & (freqs <= hi)
+            L[m] = _participation(acc[..., sel], w[sel], p[m])
+    out = []
+    for q, x in zip(modes, L.reshape(len(modes), ni)):
+        d = {"f": q["frequency_Hz"], "zeta": q["damping_ratio"], "f_pole": q.get("picked_Hz", q["frequency_Hz"]), "L": x,
+             "order": q["order"], "method": q["method"], "band": tuple(q["band_Hz"])}
+        if q.get("refined_from"):
+            d["refined"] = tuple(q["refined_from"])
+        out.append(d)
+    return sorted(out, key=lambda d: d["f"])
 
 
 def _write_uff55(path: str, fit: Fit, resp: List[Dict], real_modes: bool, name: str) -> bool:

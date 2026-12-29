@@ -146,6 +146,7 @@ def _same(a: Dict, b: Dict) -> bool:
 
 class ModalFitTab(QWidget):
     fit_changed = Signal()              # self.fit is new (or None)
+    model_opened = Signal()             # saved modes were opened to continue with them
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -156,6 +157,7 @@ class ModalFitTab(QWidget):
         self._labels: Dict[str, tuple] = {}     # edited (responses, references) of these data sets
         self._stash: Dict[str, List[Dict]] = {}  # picks of the data sets opened in this session
         self._key = ""
+        self._files: Dict[str, str] = {}        # where the modes of these data sets were saved or opened
         self._pending = ""                      # folder to open when the tab is shown next
         self._hover: Optional[tuple] = None     # ("pick" | "pole", index)
         self._busy = self._again = False
@@ -178,7 +180,7 @@ class ModalFitTab(QWidget):
             v.setAcceptDrops(False)
         self._show_modes()
         self._set_ready(False)
-        self._message("Choose a folder with random or stepped-sine runs, or drop a UFF file with FRFs here.")
+        self._message("Choose a folder with random or stepped-sine runs, or drop a UFF file with FRFs or saved modes (.json) here.")
 
     # ------------------------------------------------------------------ construction
     def _build_top(self) -> QHBoxLayout:
@@ -327,6 +329,9 @@ class ModalFitTab(QWidget):
         self.b_save = QPushButton("💾 Save modes…")
         self.b_save.setToolTip("Save frequencies, damping and mode shapes as JSON, CSV and UFF 55")
         self.b_save.clicked.connect(self._save)
+        self.b_open = QPushButton("Open modes…")
+        self.b_open.setToolTip("Open saved modes (.json) with their FRFs, band and settings, and continue with them")
+        self.b_open.clicked.connect(self._browse_model)
         self.hint = QLabel(wordWrap=True)
 
         self.p_shape = pg.PlotWidget()
@@ -349,7 +354,7 @@ class ModalFitTab(QWidget):
         v.addLayout(form)
         v.addWidget(self.table, 1)
         v.addLayout(self._row(self.b_refine, self.b_del, self.b_clear))
-        v.addWidget(self.b_save)
+        v.addLayout(self._row(self.b_save, self.b_open))
         v.addWidget(self.hint)
         v.addWidget(self.p_shape)
         w.setMinimumWidth(300)
@@ -558,10 +563,108 @@ class ModalFitTab(QWidget):
         else:
             self._no_data("No runs with FRFs here. Modal fitting needs random or stepped-sine runs, or a UFF file.")
 
+    def _browse_model(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Open saved modes", self.data.folder if self.data else
+                                           os.path.dirname(self.folder.text()), "Modal model (*.json)")
+        if p:
+            self.open_model(p)
+
+    def open_model(self, path: str):
+        """Saved modes with their FRFs, labels, band and settings, to continue picking."""
+        name = os.path.basename(path)
+        try:
+            model = modal.load_model(path)
+            if model.get("format") != "pymodalshaker modal model" or not model["modes"]:
+                raise ValueError("no modes")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            QMessageBox.warning(self, "Open modes", f"{name} is not a file saved with 'Save modes…'.")
+            return
+        src = modal.find_data(path, model)
+        if not src:
+            uff = model["source"].get("frfs") == "UFF file"
+            QMessageBox.information(self, "Open modes", f"The FRFs of these modes ({model['source'].get('name', '')}) are not "
+                                    f"where they were. Please choose the {'UFF file' if uff else 'run folder'}.")
+            here = os.path.dirname(path)
+            src = QFileDialog.getOpenFileName(self, "FRFs of the saved modes", here,
+                                              "Universal files (*.uff *.unv *.uf);;All files (*)")[0] if uff else \
+                QFileDialog.getExistingDirectory(self, "Run folder of the saved modes", here)
+            if not src:
+                return
+        key = next((k for k in {self._key, *self._stash} if k and os.path.abspath(k) == os.path.abspath(src)), src)
+        old = self.picks if key == self._key else self._stash.get(key, [])
+        if old and QMessageBox.question(self, "Open modes", f"Replace the {len(old)} mode(s) picked on these FRFs with the "
+                                        f"{len(model['modes'])} saved in {name}?") != QMessageBox.Yes:
+            return
+        labels = self._labels.pop(key, None)            # the file has its own
+        self._open(key)
+        if self._key != key:                            # not readable: the reason is shown
+            return
+        try:
+            used = modal.restore(model, self.data)
+        except ValueError as e:
+            if labels:
+                self.set_labels(*labels)
+            QMessageBox.warning(self, "Open modes", str(e))
+            return
+        self._labels[key] = (self.data.responses, self.data.references)
+        self._restore_settings(model, used)
+        self._fill_dofs()
+        self.picks = []
+        self._data_changed()
+        self.picks = modal.saved_picks(model, self.H, self.deriv, self.data.freqs, self.data.references)
+        self._files[key] = path
+        self._picks_changed(select=0)
+        self.stab.setChecked(True)
+        self._refit()
+        self._zoom_band()
+        self.hint.setText(f"<span style='color:{C.ok}'>Opened {len(self.picks)} mode(s) from {name}.</span> "
+                          + (self.fit.note if self.fit is not None else ""))
+        self.hint.setVisible(True)
+        self.model_opened.emit()
+
+    def _restore_settings(self, model: Dict, used: List[int]):
+        """Widgets as they were when the modes were saved, without any calculation."""
+        s, modes = model.get("settings", {}), model["modes"]
+        last = max(modes, key=lambda q: q["order"])
+        band = s.get("band_Hz") or modes[-1]["band_Hz"]
+        combos = ((self.est, model["source"].get("estimator")), (self.frf_type, s.get("frf_type")),
+                  (self.method, s.get("method") or last["method"]))
+        spins = ((self.max_order, s.get("max_order") or max(self.max_order.value(), last["order"])),
+                 (self.step, s.get("order_step")), (self.f_tol, s.get("f_tolerance_percent")),
+                 (self.z_tol, s.get("damping_tolerance_percent")), (self.z_max, s.get("max_damping_percent")))
+        checks = ((self.res_lo, s.get("lower_residual")), (self.res_hi, s.get("upper_residual")))
+        for w in (*(x[0] for x in combos + spins + checks), self.shape_type, self.region, *self._resp_actions()):
+            w.blockSignals(True)
+        for w, v in combos:
+            if v and w.findText(v) >= 0:
+                w.setCurrentText(v)
+        for w, v in spins:
+            if v is not None:
+                w.setValue(v)
+        for w, v in checks:
+            if v is not None:
+                w.setChecked(v)
+        self.shape_type.setCurrentIndex(int(bool(s.get("real_modes"))))
+        for i, (a, r) in enumerate(zip(self._resp_actions(), self.data.responses)):
+            a.setChecked(i in used)
+            a.setText(self._resp_text(r))
+        self.region.setRegion(tuple(band))
+        for w in (*(x[0] for x in combos + spins + checks), self.shape_type, self.region, *self._resp_actions()):
+            w.blockSignals(False)
+        self._spins_from_region()
+
     def open_uff(self, path: str):
+        if path.lower().endswith(".json"):              # dropped or typed like a UFF file
+            self.open_model(path)
+        else:
+            self._open(path)
+
+    def _open(self, path: str):
+        """Show a UFF file or a run folder."""
         self.run_sel.blockSignals(True)
         if self.run_sel.findData(path) < 0:
-            self.run_sel.addItem(f"[UFF] {os.path.basename(path)}", path)
+            kind = detect_suite(path) if os.path.isdir(path) else "UFF"
+            self.run_sel.addItem(f"[{kind}] {os.path.basename(os.path.normpath(path))}", path)
         self.run_sel.setCurrentIndex(self.run_sel.findData(path))
         self.run_sel.blockSignals(False)
         self._load_selected()
@@ -1170,18 +1273,24 @@ class ModalFitTab(QWidget):
         if self.fit is None:
             return
         path, _ = QFileDialog.getSaveFileName(self, "Save modes (JSON, with CSV and UFF next to it)",
-                                              self._default_path("modes") + ".json", "Modal model (*.json)")
+                                              self._files.get(self._key) or self._default_path("modes") + ".json",
+                                              "Modal model (*.json)")
         if path:
             self.save_to(path)
 
     def save_to(self, path: str):
         settings = {"frf_type": self.frf_type.currentText(), "real_modes": self.shape_type.currentIndex() == 1,
-                    "lower_residual": self.res_lo.isChecked(), "upper_residual": self.res_hi.isChecked()}
+                    "lower_residual": self.res_lo.isChecked(), "upper_residual": self.res_hi.isChecked(),
+                    "band_Hz": list(self.band()), "method": self.method.currentText(), "max_order": self.max_order.value(),
+                    "order_step": self.step.value(), "f_tolerance_percent": self.f_tol.value(),
+                    "damping_tolerance_percent": self.z_tol.value(), "max_damping_percent": self.z_max.value()}
         try:
-            files = modal.save_model(path, self.data, self.idx, self.est.currentText(), self.fit, self.picks, settings)
+            files = modal.save_model(path, self.data, self.idx, self.est.currentText(), self.fit, self.picks, settings,
+                                     self._key)
         except Exception as e:
             QMessageBox.critical(self, "Save modes", f"{type(e).__name__}: {e}")
             return
+        self._files[self._key] = files[0]
         self.hint.setText(f"<span style='color:{C.ok}'>Saved {len(self.picks)} mode(s): "
                           f"{', '.join(os.path.basename(p) for p in files)}</span>")
         self.hint.setToolTip(os.path.dirname(files[0]))

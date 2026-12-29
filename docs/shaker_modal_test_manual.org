@@ -802,7 +802,9 @@ FRFs/ keep the measured direction and the measured data.
    band first, because a missing mode distorts its neighbours. It runs in the
    background, the button shows the progress, and a second click stops it. Refined modes carry a * in the /Order/
    column; *Unrefine* goes back.
-7. *Save modes…* writes the result.
+7. *Save modes…* writes the result. *Open modes…* (or dropping the =.json= on the tab) brings it back later with its
+   FRFs, labels, band and settings, so you can pick, remove and refine further. If the FRFs were moved, the program
+   asks for them.
 
 Picked modes are kept when the band moves, so a wide range can be fitted band by band. Modes inside the
 current band are fitted over it, the others over the band they were picked in; overlapping bands are
@@ -837,6 +839,8 @@ No method is best for all data. If two of them agree on a mode, it is most likel
 | =<name>.json= | everything: source, settings, frequencies, damping, orders, MPC and complex shapes            |
 | =<name>.csv=  | one row per mode and point                                                                   |
 | =<name>.uff=  | mode shapes as dataset 55 (motion responses, global X/Y/Z per node)                          |
+
+If =<name>.uff= already holds measured FRFs, it is kept and the shapes go to =<name>_modes.uff=.
 
 With a response at the node and axis of the reference (*drive point*), the shapes are mass-normalised in
 SI units (1/√kg). Without one the largest component is 1, and the tab says so.

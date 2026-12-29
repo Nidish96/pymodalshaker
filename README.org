@@ -786,6 +786,9 @@ The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode sh
    With more references than responses (roving hammer), the shapes cover the excitation points, by
    reciprocity. If sensor and force have opposite signs at the drive point although the labels say
    otherwise, the sign is corrected and the tab tells you to check the directions.
+   /Open modes.../ (or dropping the =.json= on the tab) brings a saved fit back with its FRFs, labels, band and
+   settings, and switches on the stabilization diagram, so you can pick, remove and refine further. If the FRFs
+   were moved, the program asks for them.
 
 The indicator functions, the LSCF pole solver and the shape fit follow the algorithms of
 [[https://github.com/sandialabs/sdynpy][SDynPy]] (Sandia National Laboratories, GPL v3), rewritten for this app; SDynPy itself is not needed.
