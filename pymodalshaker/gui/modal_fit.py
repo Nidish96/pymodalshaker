@@ -81,14 +81,17 @@ class ModalFitTab(QWidget):
         split.setStretchFactor(1, 1)
         split.setSizes([330, 1070])
         lay.addWidget(split, 1)
+        self.setAcceptDrops(True)
+        for v in self.findChildren(pg.GraphicsView):        # let drops on the plots reach the tab
+            v.setAcceptDrops(False)
         self._show_modes()
         self._set_ready(False)
-        self._message("Choose a folder with random or stepped-sine runs, or a UFF file with FRFs.")
+        self._message("Choose a folder with random or stepped-sine runs, or drop a UFF file with FRFs here.")
 
     # ------------------------------------------------------------------ construction
     def _build_top(self) -> QHBoxLayout:
         self.folder = QLineEdit()
-        self.folder.setPlaceholderText("A run folder, or a folder containing run folders (random or stepped sine)")
+        self.folder.setPlaceholderText("A run folder, a folder containing run folders, or a UFF file with FRFs")
         self.folder.returnPressed.connect(self.rescan)
         browse = QToolButton(text="…")
         browse.clicked.connect(self._browse)
@@ -403,6 +406,18 @@ class ModalFitTab(QWidget):
         if p:
             self.open_uff(p)
 
+    def dragEnterEvent(self, ev):
+        if ev.mimeData().hasUrls() and ev.mimeData().urls()[0].isLocalFile():
+            ev.acceptProposedAction()
+
+    def dropEvent(self, ev):
+        path = ev.mimeData().urls()[0].toLocalFile()
+        ev.acceptProposedAction()
+        if os.path.isdir(path):
+            self.open_folder(path)
+        else:
+            self.open_uff(path)
+
     def open_folder(self, folder: str):
         self.folder.setText(folder)
         self.rescan()
@@ -418,6 +433,10 @@ class ModalFitTab(QWidget):
             QTimer.singleShot(0, lambda: self.open_folder(folder))
 
     def rescan(self):
+        path = self.folder.text().strip().strip('"')
+        if os.path.isfile(path):                        # a UFF file typed or pasted instead of a folder
+            self.open_uff(path)
+            return
         runs = [r for r in find_runs(self.folder.text().strip()) if detect_suite(r) in ("random", "stepped")]
         self.run_sel.blockSignals(True)
         self.run_sel.clear()

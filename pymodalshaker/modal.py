@@ -48,6 +48,7 @@ UNSTABLE, FREQ_STABLE, STABLE = 0, 1, 2
 _UNITS = {"g": (2, 9.80665), "m/s²": (2, 1.0), "m/s^2": (2, 1.0), "m/s2": (2, 1.0), "mm/s²": (2, 1e-3),
           "m/s": (1, 1.0), "mm/s": (1, 1e-3), "in/s": (1, 0.0254),
           "m": (0, 1.0), "mm": (0, 1e-3), "µm": (0, 1e-6), "um": (0, 1e-6), "in": (0, 0.0254)}
+_SPEC_DERIV = {8: 0, 11: 1, 12: 2}        # UFF 58 specific data type: displacement, velocity, acceleration
 _FORCE = {"N": 1.0, "kN": 1e3, "lbf": 4.4482216152605}
 
 
@@ -72,8 +73,12 @@ class FRFData:
         for r in self.responses:
             d = _UNITS.get(r["units"], (None,))[0]
             if d is None:
+                d = r.get("derivative")                         # the UFF file's data type
+                if d is not None and override is not None:
+                    d = override
+            if d is None:
                 d = 2 if r["sensor_type"].startswith("Accel") else 0
-            elif override is not None:
+            elif override is not None and r["units"] in _UNITS:
                 d = override
             if override is not None and r["sensor_type"] in ("Voltage", "Custom"):
                 d = override
@@ -111,8 +116,12 @@ def _from_sets(sets: Sequence[Dict]):
         direction = _DIR_NAME.get(d, "")
         name = ent if ent and ent.upper() != "NONE" else f"{node}{direction}"
         units = str(s.get(f"{ax}_axis_units_lab", "")).strip()
-        return {"name": name, "node": node, "direction": direction, "units": "" if units.upper() == "NONE" else units,
-                "sensor_type": _type_from_spec(s.get(f"{ax}_spec_data_type", dflt))}
+        code = int(s.get(f"{ax}_spec_data_type", dflt) or 0)
+        out = {"name": name, "node": node, "direction": direction, "units": "" if units.upper() == "NONE" else units,
+               "sensor_type": _type_from_spec(code)}
+        if side == "rsp" and code in _SPEC_DERIV:
+            out["derivative"] = _SPEC_DERIV[code]
+        return out
 
     def x_key(s):
         x = np.asarray(s["x"], float)
@@ -168,6 +177,9 @@ def load_uff(path: str) -> FRFData:
     d = pyuff.UFF(path).read_sets()
     H, f, resp, refs, note = _from_sets(d if isinstance(d, list) else [d])
     H, f = _finish({"FRF": H}, f)
+    if any(r["units"] not in _UNITS and "derivative" not in r and r["sensor_type"] == "Voltage" for r in resp):
+        note = (note + " The file does not say what the responses measure: set 'FRF type' (displacement is "
+                "assumed).").strip()
     base = os.path.splitext(os.path.basename(path))[0]
     df = np.diff(f)
     return FRFData(base, os.path.dirname(os.path.abspath(path)), base, f, H, resp, refs, "UFF file",

@@ -742,8 +742,8 @@ app) and the app now mutes that one logging category at start-up. To see it agai
 * Modal fitting
 The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode shapes from measured FRFs.
 1. *Data*: scan a folder and choose a run. Only random and stepped-sine runs are listed, because the
-   other suites have no FRFs. /UFF file.../ opens the FRFs (dataset 58) of any UFF file, also with
-   several references. Choose H1, H2 or Hv, and tick the responses to use.
+   other suites have no FRFs. /UFF file.../ opens the FRFs (dataset 58) of any UFF file, from a single
+   FRF to several references; you can also drop the file on the tab or paste its path. Choose H1, H2 or Hv, and tick the responses to use.
 2. *Band*: switch between the indicator functions *CMIF*, *QMIF*, *MMIF* and *NMIF*, and drag the two
    vertical lines (or type the limits). Drag elsewhere to pan, use the wheel to zoom.
 3. *Fit*: choose the method, the maximum polynomial order and its step, and switch on

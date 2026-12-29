@@ -763,7 +763,9 @@ compared directly with a stepped-sine or random FRF. Harmonic runs (no FRF) are 
 
 This tab ([[fig:modal]]) extracts natural frequencies, damping ratios and mode shapes from measured FRFs.
 Only *random* and *stepped-sine* runs are listed, because the other suites have no FRFs. *UFF file…*
-opens the FRFs (dataset 58) of any UFF file, also with several references.
+opens the FRFs (dataset 58) of any UFF file, from a single FRF to several references; you can also drop
+the file on the tab or paste its path. If the file does not say whether the responses are acceleration,
+velocity or displacement, the tab asks you to set /FRF type/.
 
 ** Steps
 1. Choose the run, the estimator (H1/H2/Hv) and the responses to use. By default the largest group of
