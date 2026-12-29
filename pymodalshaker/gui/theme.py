@@ -89,7 +89,14 @@ def apply(app: QApplication, theme: str) -> None:
     hints = app.styleHints()
     if hasattr(hints, "setColorScheme"):                 # Qt ≥ 6.8: native title bars follow
         hints.setColorScheme(Qt.ColorScheme.Dark if C.dark else Qt.ColorScheme.Light)
+    # Newer Qt versions do not pass a palette on through widgets with a style sheet: off meanwhile
+    sheets = [(w, w.styleSheet()) for w in app.allWidgets() if w.styleSheet()] if was_dark != C.dark else []
+    for w, _ in sheets:
+        w.setStyleSheet("")
     app.setPalette(palette(theme))                       # after the scheme, so it wins
+    app.sendPostedEvents()
+    for w, sheet in sheets:
+        w.setStyleSheet(remap(sheet, C.dark))
     pg.setConfigOptions(background=C.plot_bg, foreground=C.plot_fg)
     if was_dark != C.dark:
         _restyle(app, old_fg, old_text)
@@ -162,12 +169,6 @@ def _swap_brush(brush, old_fg: str):
 
 def _restyle(app: QApplication, old_fg: str, old_text: QColor) -> None:
     for w in app.allWidgets():
-        ss = w.styleSheet()
-        if ss:
-            new = remap(ss, C.dark)
-            if new != ss or "palette(" in ss:
-                w.setStyleSheet("")                  # force a re-polish with the new palette
-                w.setStyleSheet(new)
         if isinstance(w, QLabel):
             t = w.text()
             if HEX.search(t):

@@ -84,8 +84,8 @@ It offers four *excitation suites*:
 | Harmonic           | One base frequency with a list of harmonics (amplitude and phase each), fixed or controlled with a quasi-Newton (Broyden) controller | Time data only (TDMS), control log                                                 |
 | Phase Quadrature   | For each drive level the frequency is tracked to phase quadrature (or to maximum abs(H1), reference-free)              | Amplitude-dependent resonance (backbone), H1 at resonance, harmonics, time data    |
 
-** The five tabs
-The window has five tabs that follow the order of a test:
+** The six tabs
+The window has six tabs that follow the order of a test:
 1. *Channel Setup* --- one row per sensor (Section [[*Channel Setup]]).
 2. *Output Setup* --- the drive channel, the suite and its settings, block size and sampling rate,
    external trigger (Section [[*Output Setup: common settings]] and the suite chapters).
@@ -95,6 +95,8 @@ The window has five tabs that follow the order of a test:
    runs and re-process (Section [[*Data Viewer]]).
 5. *Modal Fitting* --- natural frequencies, damping and mode shapes from the FRFs of a run
    (Section [[*Modal Fitting]]).
+6. *Mode Shapes* --- the shapes on the structure, and their expansion on an FE mesh
+   (Section [[*Mode Shapes and SEREP]]).
 
 The suite is chosen *only* on the Output Setup tab. The Measurement tab and the Data Viewer then
 show only what applies to that suite.
@@ -102,7 +104,7 @@ show only what applies to that suite.
 * Installation and start-up
 ** Requirements
 - Python 3.10 or newer. Installing with pip pulls in PySide6, pyqtgraph, numpy, scipy, nidaqmx,
-  npTDMS and pyuff.
+  npTDMS, pyuff and h5py.
 - The *NI-DAQmx driver* from ni.com for hardware use. Without the driver the program still runs, in
   simulation mode.
 - Tested on Ubuntu (Wayland and X11) and on Windows.
@@ -851,6 +853,57 @@ or a wrong /FRF type/.
 
 The algorithms follow SDynPy (Sandia National Laboratories, GPL v3).
 
+* Mode Shapes and SEREP
+#+CAPTION: Mode Shapes: FE file and sensors (top left), test modes and FE modes of the basis (bottom left), measured motion over the expanded shape (centre), MAC between expanded shapes and FE modes (right).
+#+NAME: fig:shapes
+#+ATTR_LATEX: :width \textwidth
+[[file:images/29_mode_shapes.png]]
+
+The tab uses the modes picked on the Modal Fitting tab and follows every change there. /More → Open saved modes…/
+takes a saved modal model (=.json=) instead.
+
+** FE model
+/Open FE result…/ reads a MED file (=.rmed=, =.med=) of Code_Aster / Salome-Meca: mesh, node and element groups,
+and the displacement field with one step per mode. If a solid mesh has inner nodes, the program asks whether to
+import only its surface; that is enough for the shapes and the expansion. If mesh and modes are in two files, open
+the mesh and then use /More → Add FE modes from another file…/.
+
+** Sensors
+- *Place on the mesh*: /Click on model/, then click the nodes in the order of the test; a click on a sensor takes
+  it off. /Add/ places all nodes of a group, or typed FE node numbers. Typed coordinates move a sensor to the
+  nearest node.
+- *Numbers*: groups come in the order of the FE numbers, which is rarely that of the test. Select node 1 and use
+  /Edit → Number around Z/ (or X, Y), and /Reverse numbering/ if the test went the other way round. Typing a number
+  that is taken swaps the two sensors.
+- *Local axes*: with /Normal = X/ the outward surface normal is the local X axis of the sensor. A channel labelled
+  1+X then measured along the normal of node 1, 1-X against it. The local Z is the direction in the surface closest
+  to the global Z, and Y completes the right-handed system. (With /Normal = Z/ the local Y is closest to the global
+  Y.) /Global axes/ and /Custom…/ do not need a surface.
+- *Outward*: away from the material for solids, away from the centre of the part for shells. /Flip/ turns single
+  normals; /More → Shell normals as in the mesh/ uses the orientation of the elements.
+- *Without an FE model*: type the coordinates or paste rows with node, x, y, z. /Lines/ and /Faces/ connect the
+  nodes; faces also give the outward normals.
+
+The display /Geometry/ shows the local axes: X red, Y green, Z blue. Check them before you interpret shapes.
+
+** Expansion
+SEREP (System Equivalent Reduction Expansion Process) describes each measured shape by a few FE modes. With the FE
+modes at the measured directions \(\Phi_a\) and on all nodes \(\Phi_n\):
+\[ q = \Phi_a^{+}\,\phi_{\mathrm{test}}, \qquad \phi_{\mathrm{exp}} = \Phi_n\,q . \]
+- Tick the FE modes of the basis or type them (7-10, 14). Use clearly fewer modes than measured directions: with
+  equal numbers the sensors are always matched exactly, and with more the result is not unique.
+- *Match* is the MAC between the measured and the expanded shape at the sensors. A low value means that the basis
+  does not contain this mode, or that numbers or directions of sensors are wrong.
+- *MAC* compares the expanded shapes with all FE modes. Only the modes of the basis can have large values, so read
+  it together with the match. /Test – FE, at the sensors/ does not depend on the basis.
+- Closely spaced FE modes, such as the pairs of a round part, share the MAC between them.
+
+** Display and saving
+/Overlay/ shows the expanded shape with the measured motion (orange) and the expansion in the same directions
+(blue): the closer the two, the better. Drag to rotate, Shift + drag to move, use the wheel to zoom.
+/Save/ writes the expanded or the test shapes with their mesh as =.vtu= (ParaView) or =.uff= (datasets 15, 82
+and 55, global directions). /More → Save geometry…/ keeps the sensors, lines, basis and the path of the FE file.
+
 * Hardware notes
 - *Delta-sigma rates.* NI 9234/9232/9250/9235/9236/9260 support only discrete rates (master
   timebase ÷ 256 ÷ n). Modules in one task share one timebase. The NI 9234 (13.1072 MHz) and the NI
@@ -927,6 +980,7 @@ pymodalshaker/
   harmonics.py       Fourier-series decomposition (FFT lines and least squares)
   results.py         reading saved runs back (Data Viewer)
   modal.py           modal fitting: indicator functions, pole solvers, mode shapes
+  fe.py              MED files, sensor axes, SEREP expansion, MAC
   export.py          UFF 58 and TDMS writers
   gui/               PySide6 tabs and widgets
 #+end_example

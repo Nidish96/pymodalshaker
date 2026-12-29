@@ -145,6 +145,8 @@ def _same(a: Dict, b: Dict) -> bool:
 
 
 class ModalFitTab(QWidget):
+    fit_changed = Signal()              # self.fit is new (or None)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.data: Optional[modal.FRFData] = None
@@ -993,6 +995,7 @@ class ModalFitTab(QWidget):
         self._draw_mif_synth()
         self._draw_frf()
         self._show_modes(select, err)
+        self.fit_changed.emit()
 
     def _twins(self) -> str:
         """Two picks that look like the same mode at two orders."""

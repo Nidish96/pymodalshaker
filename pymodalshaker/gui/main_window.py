@@ -22,6 +22,7 @@ from ..engine import Callbacks, MeasurementEngine
 from .channel_setup import ChannelTable
 from .measurement import MeasurementTab
 from .modal_fit import ModalFitTab
+from .shapes_tab import ModeShapesTab
 from .output_setup import OutputSetup
 from .viewer import ViewerTab
 from . import theme
@@ -149,12 +150,14 @@ class MainWindow(QMainWindow):
         self.meas = MeasurementTab()
         self.viewer = ViewerTab()
         self.modal = ModalFitTab()
+        self.shapes = ModeShapesTab(self.modal)
         self.tabs = QTabWidget()
         self.tabs.addTab(self.chan, "1 · Channel Setup")
         self.tabs.addTab(self.out, "2 · Output Setup")
         self.tabs.addTab(self.meas, "3 · Measurement")
         self.tabs.addTab(self.viewer, "4 · Data Viewer")
         self.tabs.addTab(self.modal, "5 · Modal Fitting")
+        self.tabs.addTab(self.shapes, "6 · Mode Shapes")
         self.tabs.setStyleSheet("QTabBar::tab { padding: 8px 18px; font-size: 10.5pt }")
         self.setCentralWidget(self.tabs)
 
@@ -543,5 +546,6 @@ class MainWindow(QMainWindow):
             self.thread.quit()
             self.thread.wait(15000)
         self.modal.shutdown()
+        self.shapes.shutdown()
         self.settings.setValue("last_setup", self.gather_config().to_json())
         ev.accept()
