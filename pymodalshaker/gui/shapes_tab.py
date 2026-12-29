@@ -28,6 +28,7 @@ from . import view3d
 from .colors import C
 from .modal_fit import _Cancelled, _FillButton, _Job
 from .sensor_table import History, SensorTable, keep_scroll
+from .widget_state import restore, values
 from .view3d import LINES, POINTS, TRIANGLES, View3D, arrow, arrow_label
 
 NODE, FE, AXES, FLIP, X = 0, 1, 2, 3, 4                         # columns of the sensor table
@@ -95,7 +96,8 @@ class ModeShapesTab(QWidget):
         self._geometry_note = ""
         self._seen = None                               # the modes shown at present
         self._job: Optional[_Job] = None
-        self._then = None
+        self._then = self._failed = None
+        self._camera: Optional[Dict] = None             # of a workspace, until the view exists
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
         self.history = History()
@@ -455,6 +457,9 @@ class ModeShapesTab(QWidget):
         self.t_sens.install_view(self.view)
         self.view_lay.addWidget(self.view)
         self._bounds()
+        if self._camera:
+            self.view.set_camera(self._camera)
+            self._camera = None
         self._draw()
 
     def dragEnterEvent(self, ev):
@@ -483,9 +488,9 @@ class ModeShapesTab(QWidget):
         if p:
             self.open_fe(p)
 
-    def _run(self, fn, then, saving: bool = False):
-        """fn(progress=...) in the background, then then(result). saving: a file is written, not read."""
-        self._then, self._saving = then, saving
+    def _run(self, fn, then, saving: bool = False, failed=None):
+        """fn(progress=...) in the background, then then(result), or failed(). saving: a file is written, not read."""
+        self._then, self._saving, self._failed = then, saving, failed
         self._job = _Job(fn, {})
         button = self.b_save if saving else self.b_fe
         self._job.signals.progress.connect(button.set_progress)
@@ -512,6 +517,8 @@ class ModeShapesTab(QWidget):
                 QMessageBox.warning(self, "Save", f"Not saved: {res}")
             else:
                 QMessageBox.warning(self.window(), "FE result", f"The file could not be read.\n\n{res}")
+            if self._failed is not None:
+                self._failed()
             return
         self._then(res)
 
@@ -670,6 +677,72 @@ class ModeShapesTab(QWidget):
                 "surface_only": bool(m is not None and m.kept is not None),
                 "sensors": [dict(vars(s)) for s in self.sensors], "lines": self.lines.text(),
                 "faces": self.faces.text(), "inputs": self.inputs.text(), "fe_modes": None if self._auto else [k + 1 for k in self.basis]}
+
+    # ------------------------------------------------------------------ workspace
+    def _look_widgets(self) -> Dict:
+        return {"play": self.b_play, "amplitude": self.amp, "mesh": self.edges, "mac": self.b_mac, "mac_kind": self.mac_kind}
+
+    def state(self) -> Dict:
+        m = self.model
+        return {"geometry": self.geometry(), "modes_file": m.modes_path if m is not None else "",
+                "field": m.fieldname if m is not None else "", "normals_as_mesh": self.a_as_mesh.isChecked(),
+                "saved_modes": os.path.abspath(self.saved["path"]) if self.saved is not None else "",
+                "look": {**values(self._look_widgets()), "display": self.display.checkedId(),
+                         "test_mode": self.t_test.currentRow(), "fe_mode": self.t_fe.currentRow(),
+                         "camera": self.view.camera() if self.view is not None else self._camera}}
+
+    def set_state(self, d: Dict, then):
+        """Replaces model, sensors and test modes; then() once the FE model is read, which happens in the background.
+        Raises an exception if this cannot be restored."""
+        g = d["geometry"]
+        [fe.Sensor(**s) for s in g["sensors"]]          # raises before anything is changed
+        self.a_as_mesh.blockSignals(True)
+        self.a_as_mesh.setChecked(d["normals_as_mesh"])
+        self.a_as_mesh.blockSignals(False)
+        path, extra = g.get("fe_file"), d["modes_file"]
+        self.saved = None
+        problem = ""
+        if d["saved_modes"]:
+            try:
+                self.saved = {**modal.load_model(d["saved_modes"]), "path": d["saved_modes"]}
+            except (OSError, ValueError, KeyError, TypeError):
+                problem = f"The test modes {d['saved_modes']} could not be read."
+        self._seen = self.saved if self.saved is not None else self.source.fit
+
+        def finish(*_):
+            self._restore_look(d.get("look", {}))
+            then()
+        if path and not os.path.isfile(path):           # the sensors have no place without it
+            problem = f"{path} was not found."
+            g = {"sensors": []}
+            path = ""
+        if not path:
+            self._open_geometry({**g, "fe_file": None}, "")
+            finish()
+        else:
+            def read(progress):
+                m = fe.read_med(path, progress)
+                file = extra if extra and os.path.isfile(extra) else m.path
+                if d["field"] and (os.path.abspath(file) != os.path.abspath(m.path) or d["field"] != m.fieldname):
+                    fe.read_med_modes(file, m, d["field"], progress)
+                return m
+            self._run(read, lambda m: (self._loaded(m, g), finish()), failed=then)
+        if problem:
+            raise ValueError(problem)
+
+    def _restore_look(self, look: Dict):
+        restore(self._look_widgets(), look)
+        for t, k in ((self.t_test, "test_mode"), (self.t_fe, "fe_mode")):
+            if 0 <= look.get(k, -1) < t.rowCount():
+                t.blockSignals(True)
+                t.selectRow(look[k])
+                t.blockSignals(False)
+        self._show(look.get("display", GEOMETRY))
+        if look.get("camera"):
+            if self.view is not None:
+                self.view.set_camera(look["camera"])
+            else:
+                self._camera = look["camera"]
 
     def _save_geometry(self):
         p, _ = QFileDialog.getSaveFileName(self, "Save geometry", os.path.join(self._dir(), "geometry.json"),

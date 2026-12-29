@@ -27,6 +27,7 @@ from ..results import detect_suite, find_runs, scan_run
 from .colors import SOLID, C
 from .modal_labels import LabelDialog
 from .plots import export_dialog
+from .widget_state import restore, values
 
 AXIS_W, RIGHT_W = 66, 46              # equal axis widths keep the x axes of all plots aligned
 FILL_REST = "#6f7f78"                 # the part of the button that is not filled yet
@@ -670,7 +671,7 @@ class ModalFitTab(QWidget):
     def _restore_settings(self, model: Dict, used: List[int]):
         """Widgets as they were when the modes were saved, without any calculation."""
         s, modes = model.get("settings", {}), model["modes"]
-        last = max(modes, key=lambda q: q["order"])
+        last = max(modes, key=lambda q: q["order"], default={"order": 0, "method": None})
         band = s.get("band_Hz") or modes[-1]["band_Hz"]
         combos = ((self.est, model["source"].get("estimator")), (self.frf_type, s.get("frf_type")),
                   (self.method, s.get("method") or last["method"]))
@@ -747,7 +748,10 @@ class ModalFitTab(QWidget):
     def _set_data(self, key: str, data: modal.FRFData):
         self._stash_picks()
         self._key, self.data, self.poles = key, data, None
-        self.picks = self._stash.get(key, [])
+        lab = self._labels.get(key)                     # the file may have changed since a workspace was saved
+        if lab and (len(lab[0]), len(lab[1])) != (len(data.responses), len(data.references)):
+            del self._labels[key]
+        self.picks = [q for q in self._stash.get(key, []) if np.size(q["L"]) == len(data.references)]
         cur = self.est.currentText()
         self.est.blockSignals(True)
         self.est.clear()
@@ -1323,12 +1327,89 @@ class ModalFitTab(QWidget):
         if path:
             self.save_to(path)
 
+    def _settings(self) -> Dict:
+        return {"frf_type": self.frf_type.currentText(), "real_modes": self.shape_type.currentIndex() == 1,
+                "lower_residual": self.res_lo.isChecked(), "upper_residual": self.res_hi.isChecked(),
+                "band_Hz": list(self.band()), "method": self.method.currentText(), "max_order": self.max_order.value(),
+                "order_step": self.step.value(), "f_tolerance_percent": self.f_tol.value(),
+                "damping_tolerance_percent": self.z_tol.value(), "max_damping_percent": self.z_max.value()}
+
+    # ------------------------------------------------------------------ workspace
+    def _look(self) -> Dict:
+        return {"response": self.resp_sel, "reference": self.ref_sel, "indicator": self.mif_group,
+                "unstable": self.show_unstable}
+
+    def state(self) -> Dict:
+        """Everything to continue here: data sets with their labels and picked modes, settings and view."""
+        def pick(q):
+            return {**{k: q[k] for k in ("f", "f_pole", "zeta", "order", "method")}, "band": list(q["band"]),
+                    "L_re": np.real(q["L"]).tolist(), "L_im": np.imag(q["L"]).tolist(),
+                    "refined": list(q["refined"]) if q.get("refined") else None}
+        picks = {**self._stash, **({self._key: self.picks} if self._key else {})}
+        sets = [{"path": os.path.abspath(k), "picks": [pick(q) for q in picks.get(k, [])],
+                 "labels": [[dict(r) for r in x] for x in self._labels[k]] if k in self._labels else None,
+                 "saved_as": self._files.get(k, "")} for k in dict.fromkeys([*picks, *self._labels]) if k]
+        d = {"folder": self.folder.text(), "pending": self._pending, "sets": sets, "current": None,
+             "runs": [[self.run_sel.itemText(i), os.path.abspath(self.run_sel.itemData(i))]
+                      for i in range(self.run_sel.count())]}
+        if self.data is not None:
+            d["current"] = {"path": os.path.abspath(self._key), "estimator": self.est.currentText(),
+                            "used": [int(i) for i in self.idx], "settings": self._settings(),
+                            "diagram": self.stab.isChecked()}
+            d["look"] = {**values(self._look()), "mode": self.table.currentRow(), "range": self.p_mif.viewRange()[0]}
+        return d
+
+    def set_state(self, d: Dict):
+        """Replaces all data sets and picked modes. Raises ValueError if the current data cannot be read."""
+        self._stop_refine()
+        self.stab.setChecked(False)
+        self._key, self.picks, self._stash, self._labels, self._files = "", [], {}, {}, {}
+        self.folder.setText(d["folder"])
+        self._pending = d.get("pending", "")
+        self.run_sel.blockSignals(True)
+        self.run_sel.clear()
+        for text, path in d["runs"]:
+            if os.path.exists(path):
+                self.run_sel.addItem(text, path)
+        self.run_sel.setCurrentIndex(-1)
+        self.run_sel.blockSignals(False)
+        for s in d["sets"]:
+            k = s["path"]
+            self._stash[k] = [{**{x: q[x] for x in ("f", "f_pole", "zeta", "order", "method")}, "band": tuple(q["band"]),
+                               "L": np.array(q["L_re"]) + 1j * np.array(q["L_im"]),
+                               **({"refined": tuple(q["refined"])} if q["refined"] else {})} for q in s["picks"]]
+            if s["labels"]:
+                self._labels[k] = tuple(s["labels"])
+            if s["saved_as"]:
+                self._files[k] = s["saved_as"]
+        c = d["current"]
+        if c is None or not os.path.exists(c["path"]):
+            self._no_data("" if c is None else f"{c['path']} was not found.")
+            if c is None:
+                self._message("Choose a folder with random or stepped-sine runs, or drop a UFF file with FRFs or saved modes "
+                              "(.json) here.")
+            else:
+                raise ValueError(f"{c['path']} was not found.")
+            return
+        self._open(c["path"])
+        if self.data is None:
+            raise ValueError(f"{c['path']} could not be read.")
+        picks = self.picks
+        self._restore_settings({"settings": c["settings"], "modes": [], "source": {"estimator": c["estimator"]}},
+                               [i for i in c["used"] if i < len(self.data.responses)] or [0])
+        self.picks = []                                 # not fitted before everything is in place
+        self._data_changed()
+        self.picks = picks
+        look = d.get("look", {})
+        restore(self._look(), look)
+        self._draw_mif()
+        self._picks_changed(select=look.get("mode", 0))
+        self.stab.setChecked(c["diagram"])
+        if "range" in look:
+            self.p_mif.setXRange(*look["range"], padding=0)
+
     def save_to(self, path: str):
-        settings = {"frf_type": self.frf_type.currentText(), "real_modes": self.shape_type.currentIndex() == 1,
-                    "lower_residual": self.res_lo.isChecked(), "upper_residual": self.res_hi.isChecked(),
-                    "band_Hz": list(self.band()), "method": self.method.currentText(), "max_order": self.max_order.value(),
-                    "order_step": self.step.value(), "f_tolerance_percent": self.f_tol.value(),
-                    "damping_tolerance_percent": self.z_tol.value(), "max_damping_percent": self.z_max.value()}
+        settings = self._settings()
         try:
             files = modal.save_model(path, self.data, self.idx, self.est.currentText(), self.fit, self.picks, settings,
                                      self._key)

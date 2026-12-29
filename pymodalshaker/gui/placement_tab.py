@@ -27,6 +27,7 @@ from . import view3d
 from .colors import C
 from .modal_fit import _Cancelled, _FillButton, _Job
 from .sensor_table import History, SensorTable, keep_scroll
+from .widget_state import restore, values
 from .view3d import LINES, POINTS, TRIANGLES, View3D, arrow, arrow_label
 
 LIST_FILTER = "Node list (*.csv *.txt);;All files (*)"
@@ -63,6 +64,7 @@ class PlacementTab(QWidget):
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
         self.view: Optional[View3D] = None
+        self._camera: Optional[dict] = None             # of a workspace, until the view exists
         self.history = History()
 
         split = QSplitter(Qt.Horizontal)
@@ -397,6 +399,9 @@ class PlacementTab(QWidget):
                 self.view_lay.addWidget(self.view)
                 if self.model is not None:
                     self.view.set_bounds(self.model.points)
+                if self._camera:
+                    self.view.set_camera(self._camera)
+                    self._camera = None
             else:
                 self.view_lay.addWidget(QLabel("The 3-D view needs OpenGL, which this computer does not offer.\n"
                                                "The estimation still works.", alignment=Qt.AlignCenter))
@@ -436,6 +441,63 @@ class PlacementTab(QWidget):
         self._pool.waitForDone(5000)
         if self.view is not None:
             self.view.release()
+
+    # ------------------------------------------------------------------ workspace
+    def _controls(self) -> dict:
+        return {"count": self.count, "direction": self.direction, "where": self.where, "distance": self.distance,
+                "method": self.method}
+
+    def _look(self) -> dict:
+        return {"page": self.pages, "display": self.display, "benefit": self.benefit, "amplitude": self.amp}
+
+    def state(self) -> dict:
+        m, p = self.model, self.plan
+        d = {"controls": values(self._controls()), "target": list(map(int, self.target)), "spots": [], "drives": [],
+             "excluded": [], "plan": None, "look": {**values(self._look()), "mode": self.t_modes.currentRow(),
+                                                    "camera": self.view.camera() if self.view is not None else self._camera}}
+        if m is not None:
+            d["spots"] = [[int(m.ids[s.node]), s.direction, s.keep] for s in self.spots]
+            d["drives"] = [[int(m.ids[x.node]), x.direction, None if x.vector is None else list(map(float, x.vector))]
+                           for x in self.drives]
+            d["excluded"] = m.ids[self.excluded].tolist()
+        if p is not None:
+            d["plan"] = {k: np.asarray(getattr(p, k), float).tolist() for k in ("counts", "worst", "cond")}
+        return d
+
+    def set_state(self, d: dict):
+        """For the model of the Mode Shapes tab, which is there already."""
+        m = self.model
+        if m is None or m.phi is None:
+            return
+        def at(rows):
+            return [(k, r) for k, r in ((m.index(r[0]), r) for r in rows) if k >= 0]
+        self._stop()
+        for t in (self.t_spots, self.t_in):
+            t.clearSelection()
+        self.spots = [Spot(k, r[1], bool(r[2])) for k, r in at(d["spots"])]
+        self.drives = [Drive(k, r[1], None if r[2] is None else tuple(r[2])) for k, r in at(d["drives"])]
+        self.excluded = np.zeros(len(m.points), bool)
+        self.excluded[[k for k, _ in at([[i] for i in d["excluded"]])]] = True
+        self._set_target([k for k in d["target"] if k < len(m.freqs)])
+        restore(self._controls(), d["controls"], quiet=True)
+        if d["plan"]:
+            self.plan = placement.Plan(list(self.spots), *(np.array(d["plan"][k]) for k in ("counts", "worst", "cond")))
+        look = d.get("look", {})
+        restore(self._look(), look, quiet=True)
+        self.benefit.setText("Input map" if self.pages.currentIndex() else "Benefit map")
+        if 0 <= look.get("mode", -1) < self.t_modes.rowCount():
+            self.t_modes.blockSignals(True)
+            self.t_modes.selectRow(look["mode"])
+            self.t_modes.blockSignals(False)
+        if look.get("camera"):
+            if self.view is not None:
+                self.view.set_camera(look["camera"])
+            else:
+                self._camera = look["camera"]
+        self.history.clear()
+        self._changed()
+        self._draw_curve()
+        self._play()
 
     # ------------------------------------------------------------------ FE model
     def _loading(self, on: bool):

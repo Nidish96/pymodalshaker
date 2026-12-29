@@ -210,7 +210,18 @@ instead of a PyInstaller build, put the path printed by =which pymodalshaker= in
 6. *Mode Shapes*: place the test nodes on an FE mesh (or type their coordinates), animate the mode shapes
    of tab 5, and expand them on the FE mesh with SEREP. See /Mode shapes and SEREP/ below.
 
-/File → Save setup/ stores everything as JSON. The last setup is restored automatically on startup.
+/File → Save setup/ stores the measurement settings as JSON. The last setup is restored automatically on startup.
+
+*Workspaces*: /File → Save workspace/ (=Ctrl+Shift+W=) stores the state of all tabs in one =.pmsw= file, and
+/Open workspace.../ (=Ctrl+Shift+O=) or /Reopen last workspace/ continues there: setup, FRFs and log of the last
+measurement, the run open in the Data Viewer, picked modes with labels and fit settings, sensors, geometry
+and expansion, sensor placement, plus the open tab, selections, zoom and 3-D view.
+- Runs, UFF files, saved modes and FE models are not copied, only their paths. Keep them in one folder with the
+  workspace and you can move or copy that folder as a whole. The tool asks for files that it cannot find.
+- Not stored: the live time blocks and the live displays of harmonic and phase-quadrature runs (the saved run opens in
+  the Data Viewer instead), undo steps, and simulation or hardware mode.
+- If something could not be restored, the next /Save workspace/ asks for a new name, so the old file stays complete.
+- With a workspace open, closing the app offers to save changes.
 
 *Light and dark mode*: switch with /View → Dark mode/ (=Ctrl+Shift+D=) or the sun/moon button at the
 right end of the status bar. Everything switches at once, plots included, also during a
@@ -869,6 +880,7 @@ pymodalshaker/
   modal.py         modal fitting: indicator functions, pole solvers, mode shapes, saving (Qt-free)
   fe.py            MED files, sensor axes, SEREP expansion, MAC, saving shapes (Qt-free)
   placement.py     optimal sensor placement, excitation by the inputs (Qt-free)
+  workspace.py     workspace files: state of all tabs in one file (Qt-free)
   nodelist.py      lists of sensors and inputs as CSV (Qt-free)
   export.py        UFF 58 (pyuff) and TDMS (npTDMS) writers
   gui/             PySide6 tabs, main window, shared plot widgets, sensor table & image export,
@@ -883,6 +895,7 @@ Mode Shapes tab: FE results from MED files, sensors with local axes, animated sh
 Sensor placement wizard (Tools menu): estimates good sensor places from the FE modes; sensors can be moved and edited.
 Sensors can be reordered, selected and deleted in the table and on the model, with undo and redo (both tabs).
 Inputs (shaker, hammer) with directions, and lists of sensors and inputs as CSV, in both tabs.
+Workspaces (File menu): save the state of all tabs and continue later.
 Tips and tricks for modal fitting (button on the Modal Fitting tab).
 The basis of the expansion shows how well the inputs excite each FE mode (Mode Shapes tab).
 Mode indicator functions and combined coherence of all responses on the Measurement tab, live during the test.

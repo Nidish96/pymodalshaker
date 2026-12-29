@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import asdict
 from typing import List, Optional
 
 import numpy as np
@@ -29,6 +30,7 @@ from .. import modal
 from ..frf import FRFResult
 from .plots import DualAxisPlot, FRFStack, export_dialog
 from .colors import C, SOLID
+from .widget_state import restore, values
 
 NONE_ITEM = "(none)"
 
@@ -318,6 +320,7 @@ class MeasurementTab(QWidget):
         self._history: list = []
         self._fs = 1.0
         self._result: Optional[FRFResult] = None
+        self._prepared: Optional[dict] = None       # arguments of prepare_run for the run shown
         self._dwell = 1
 
     # ------------------------------------------------------------------ save config
@@ -428,6 +431,8 @@ class MeasurementTab(QWidget):
                     dwell: int = 1, keep: int = 100, stepped: bool = False, harmonic: bool = False,
                     pq: bool = False):
         """keep: how many recent blocks the acquisition thread retains (upper limit of the strip)."""
+        self._prepared = dict(ref_i=ref_i, band=list(band), trigger=trigger, dwell=dwell, keep=keep, stepped=stepped,
+                              harmonic=harmonic, pq=pq)
         self._stepped = stepped
         self._harmonic = harmonic
         self._pq = pq
@@ -479,6 +484,55 @@ class MeasurementTab(QWidget):
         self.sweep.clear("Harmonics appear after the first frequency has been measured.")
         self.navg.setText("")
         self.progress.setValue(0)
+
+    # ------------------------------------------------------------------ workspace
+    def _look(self) -> dict:
+        return {**{f"est_{k}": cb for k, cb in self.est_cb.items()}, "response": self.frf_sel, "indicator": self.mif_sel,
+                "combined": self.coh_cb, "a": self.sel_a, "b": self.sel_b, "recent": self.n_recent, "left": self.left_tabs, "right": self.right_tabs}
+
+    def state(self) -> dict:
+        """The FRFs of the last run are in arrays(). Its time data is in the run's files (Data Viewer)."""
+        r, run = self._result, None
+        if r is not None:
+            run = {**self._prepared, "channels": [asdict(c) for c in self.channels], "n_avg": int(r.n_avg),
+                   "ref_channel": int(r.ref_i), "resp_channels": None if r.resp_i is None else list(map(int, r.resp_i))}
+        return {"run": run, "log": self.log.toPlainText(), "phase": self.phase.text(),
+                "progress": [self.progress.value(), self.progress.maximum()], "look": values(self._look())}
+
+    def arrays(self) -> dict:
+        r = self._result
+        return {} if r is None else {k: getattr(r, k) for k in ("freqs", "H1", "H2", "Hv", "coherence", "harm")
+                                     if getattr(r, k) is not None}
+
+    def set_state(self, d: dict, arrays: dict):
+        run = d["run"]
+        self.time_plot.set_curves([], [])
+        self.hist_plot.set_curves([], [])
+        self.hist_plot.clear_decorations()
+        self.hist_title.setText("<b>Recent blocks</b>")
+        self.health.setText("")
+        self._history, self._result = [], None
+        self.frf.clear()
+        self.sweep.clear("")
+        self.navg.setText("")
+        if run and arrays:
+            args = {k: run[k] for k in ("trigger", "dwell", "keep", "stepped", "harmonic", "pq")}
+            self.prepare_run([ChannelConfig(**c) for c in run["channels"]], run["ref_i"], tuple(run["band"]), **args)
+            self.on_result(FRFResult(**arrays, n_avg=run["n_avg"], ref_i=run["ref_channel"], resp_i=run["resp_channels"]))
+        else:
+            for x in (self.controller, self.hcontrol, self.pqcontrol):
+                x.reset()
+            self.pqres.clear("")
+            self.strobe.clear()
+            for x in (self.frf_sel, self.sel_a, self.sel_b):
+                x.blockSignals(True)
+                x.clear()
+                x.blockSignals(False)
+        restore(self._look(), d["look"])
+        self.log.setPlainText(d["log"])
+        self.phase.setText(d["phase"])
+        self.progress.setMaximum(max(1, d["progress"][1]))
+        self.progress.setValue(d["progress"][0]) if d["progress"][0] >= 0 else self.progress.reset()
 
     def set_running(self, running: bool):
         self.btn_start.setEnabled(not running)

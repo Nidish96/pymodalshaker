@@ -133,6 +133,11 @@ resonance moves with the drive level like a nonlinear structure.
 ** Setups and the version number
 - /File → Save setup/ and /Save setup as…/ store every setting (all tabs) as JSON;
   /File → Open setup…/ loads one. The last setup used is restored automatically at start-up.
+- /File → Save workspace/ (Ctrl+Shift+W) stores the state of *all* tabs in one =.pmsw= file: setup, FRFs of the
+  last measurement, open run, picked modes, sensors, geometry, sensor placement and the view.
+  /Open workspace…/ (Ctrl+Shift+O) or /Reopen last workspace/ continues there. Measured data and FE models are
+  not copied: keep them in one folder with the workspace, then the folder can be moved as a whole. The tool
+  asks for files that it cannot find. Live time blocks and undo steps are not stored.
 - The *window title* shows the version, e.g. =pymodalshaker 0.1.0b1=. The same version is
   written into every run's =setup.json= and TDMS files, and into the log at every start.
 

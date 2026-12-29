@@ -6,17 +6,20 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import time
 import traceback
 from collections import deque
 from typing import Optional
 
-from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QKeySequence, QPalette
 from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabBar, QTabWidget,
                                QToolButton)
 
+from .. import workspace
 from ..backends import discover_devices, make_backend
 from ..config import SUITES, AppConfig, default_config
 from ..engine import Callbacks, MeasurementEngine
@@ -29,6 +32,8 @@ from .output_setup import OutputSetup
 from .viewer import ViewerTab
 from . import theme
 from .colors import C
+
+WORKSPACES = f"Workspaces (*{workspace.EXTENSION});;All files (*)"
 
 
 def history_capacity(cfg: AppConfig) -> int:
@@ -139,11 +144,14 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         from .. import __version__
-        self.setWindowTitle(f"pymodalshaker {__version__} — shaker modal testing with NI cDAQ")
+        self._title = f"pymodalshaker {__version__} — shaker modal testing with NI cDAQ"
+        self.setWindowTitle(self._title)
         self.resize(1400, 860)
         # settings key kept from the pre-release name, so a saved last setup survives the rename
         self.settings = QSettings("ModalShaker", "ModalShakerApp")
         self.current_file = ""
+        self.workspace_file = ""
+        self._clean: Optional[str] = None                    # contents of the workspace when it was saved or opened
         # theme first, so every widget and plot is created in its colours (no re-colouring needed)
         theme.apply(QApplication.instance(), str(self.settings.value("theme", "") or theme.system_theme()))
 
@@ -181,6 +189,12 @@ class MainWindow(QMainWindow):
         self._act(m, "&Open setup…", self.open_setup, QKeySequence.Open)
         self._act(m, "&Save setup", self.save_setup, QKeySequence.Save)
         self._act(m, "Save setup &as…", self.save_setup_as, QKeySequence.SaveAs)
+        m.addSeparator()
+        self._act(m, "Open &workspace…", self.open_workspace, "Ctrl+Shift+O")
+        self.act_last = self._act(m, "&Reopen last workspace", self.reopen_workspace)
+        self._act(m, "Save wor&kspace", self.save_workspace, "Ctrl+Shift+W")
+        self._act(m, "Save workspace as…", self.save_workspace_as)
+        m.aboutToShow.connect(self._offer_last)
         m.addSeparator()
         self._act(m, "&Quit", self.close, QKeySequence.Quit)
         h = self.menuBar().addMenu("&Hardware")
@@ -220,6 +234,7 @@ class MainWindow(QMainWindow):
         if not cfg.save.folder:
             cfg.save.folder = os.path.join(os.path.expanduser("~"), "ModalTests")
         self.apply_config(cfg)
+        self._clean = workspace.content(self.workspace_state())
 
     def _about(self):
         from .. import __url__, __version__
@@ -392,6 +407,161 @@ class MainWindow(QMainWindow):
             self.current_file = p
             self.save_setup()
 
+    # ------------------------------------------------------------------ workspace
+    def workspace_state(self) -> dict:
+        """What all tabs hold, as JSON data. Parts called 'look' are only the view."""
+        p = self.placement
+        return {"setup": json.loads(self.gather_config().to_json()), "setup_file": self.current_file,
+                "measurement": self.meas.state(), "viewer": self.viewer.state(), "modal": self.modal.state(),
+                "shapes": self.shapes.state(), "placement": None if p is None else p.state(),
+                "look": {"placement_open": p is not None and self.tabs.indexOf(p) >= 0,
+                         "tab": self.tabs.tabText(self.tabs.currentIndex())}}
+
+    def _workspace_busy(self) -> bool:
+        why = ("The measurement is still running." if self.worker is not None else
+               "An FE file is still being read or written." if self.shapes._job is not None else "")
+        if why:
+            QMessageBox.information(self, "Workspace", f"{why} Please try again when it is done.")
+        return bool(why)
+
+    def _set_workspace(self, path: str):
+        self.workspace_file = path
+        self.settings.setValue("last_workspace", path)
+        self.setWindowTitle(f"{os.path.basename(path)} — {self._title}")
+        self._clean = workspace.content(self.workspace_state())
+
+    def save_workspace(self) -> bool:
+        return self._write_workspace(self.workspace_file) if self.workspace_file else self.save_workspace_as()
+
+    def save_workspace_as(self) -> bool:
+        start = self.workspace_file or os.path.join(self.meas.folder.text() if os.path.isdir(self.meas.folder.text()) else
+                                                    os.path.expanduser("~"), "workspace" + workspace.EXTENSION)
+        dlg = QFileDialog(self, "Save workspace", start, WORKSPACES)         # asks before it replaces a file
+        dlg.setAcceptMode(QFileDialog.AcceptSave)
+        dlg.setDefaultSuffix(workspace.EXTENSION[1:])
+        dlg.selectFile(os.path.basename(start))
+        return self._write_workspace(dlg.selectedFiles()[0]) if dlg.exec() else False
+
+    def _write_workspace(self, path: str) -> bool:
+        if self._workspace_busy():
+            return False
+        try:
+            workspace.save(path, self.workspace_state(), self.meas.arrays())
+        except (OSError, ValueError, TypeError) as e:
+            QMessageBox.critical(self, "Save workspace", f"The workspace was not saved.\n\n{e}")
+            return False
+        self._set_workspace(path)
+        self.statusBar().showMessage(f"Workspace saved: {path}", 8000)
+        return True
+
+    def _may_replace(self, title: str) -> bool:
+        """Offers to save changes. False: the user wants to stay."""
+        if self._clean is None or workspace.content(self.workspace_state()) == self._clean:
+            return True
+        name = os.path.basename(self.workspace_file)
+        a = QMessageBox.question(self, title, f"Save the changes to {name}?" if name else
+                                 "Save the present work as a workspace first?",
+                                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        return self.save_workspace() if a == QMessageBox.Save else a == QMessageBox.Discard
+
+    def _offer_last(self):
+        p = str(self.settings.value("last_workspace", "") or "")
+        self.act_last.setEnabled(bool(p) and os.path.isfile(p))
+        self.act_last.setText(f"&Reopen last workspace ({os.path.basename(p)})" if self.act_last.isEnabled() else
+                              "&Reopen last workspace")
+
+    def reopen_workspace(self):
+        p = str(self.settings.value("last_workspace", "") or "")
+        if p and not self._workspace_busy() and self._may_replace("Open workspace"):
+            self.load_workspace(p)
+
+    def open_workspace(self):
+        if self._workspace_busy():
+            return
+        p, _ = QFileDialog.getOpenFileName(self, "Open workspace", self.workspace_file or self.meas.folder.text(), WORKSPACES)
+        if p and self._may_replace("Open workspace"):
+            self.load_workspace(p)
+
+    def _locate(self, files: dict, needed: list):
+        """Asks for files that are not where they were. One found file usually leads to the others."""
+        for old in dict.fromkeys(needed):
+            if old not in workspace.missing(files, [old]):
+                continue
+            name = re.split(r"[\\/]", old)[-1]
+            folder = not re.search(r"\.(uff|unv|uf|r?med|mmed|json)$", name, re.I)
+            a = QMessageBox.question(self, "Open workspace", f"{'The folder' if folder else 'The file'} {name} is not where it "
+                                     f"was:\n{old}\n\nChoose it now? Without it, the part that needs it stays empty.")
+            if a == QMessageBox.Yes:
+                new = QFileDialog.getExistingDirectory(self, name) if folder else QFileDialog.getOpenFileName(self, name)[0]
+                if new:
+                    workspace.located(files, old, new)
+
+    def load_workspace(self, path: str):
+        """Puts all tabs into the saved state. The FE model is read in the background."""
+        try:
+            state, arrays, files = workspace.load(path)
+            cfg = AppConfig.from_json(json.dumps(state["setup"]))
+            m, s = state["modal"], state["shapes"]
+            needed = [m["current"]["path"] if m["current"] else "", s["geometry"].get("fe_file") or "", s["modes_file"],
+                      s["saved_modes"], state["viewer"]["run"]]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            if isinstance(e, (KeyError, TypeError)):
+                e = "A part of it is missing: the file is damaged."
+            QMessageBox.critical(self, "Open workspace", f"{os.path.basename(path)} could not be opened.\n\n{e}")
+            return
+        self._locate(files, needed)
+        state = workspace.replaced(state, files)
+        cfg = AppConfig.from_json(json.dumps(state["setup"]))
+        problems, look = [], state["look"]
+        self._clean = None                                    # until everything is in place
+
+        def part(name, fn):
+            try:
+                fn()
+            except Exception as e:                            # the other tabs are still worth having
+                problems.append(f"{name}: {e}")
+
+        def finish():
+            if state["placement"] is not None and look["placement_open"]:
+                self.open_placement()
+            if state["placement"] is not None and self.placement is not None:
+                part("Sensor Placement", lambda: self.placement.set_state(state["placement"]))
+            names = [self.tabs.tabText(i) for i in range(self.tabs.count())]
+            if look["tab"] in names:
+                self.tabs.setCurrentIndex(names.index(look["tab"]))
+            self._set_workspace(path)
+            self.statusBar().showMessage(f"Workspace opened: {path}", 8000)
+            if problems:
+                self.workspace_file = ""                      # saving must not replace the complete one
+                self.setWindowTitle(self._title)
+                QMessageBox.warning(self, "Open workspace", "Not everything could be restored:\n\n• " + "\n• ".join(problems)
+                                    + f"\n\n{os.path.basename(path)} stays as it is: 'Save workspace' will ask for a new name.")
+
+        if self.placement is not None and self.tabs.indexOf(self.placement) >= 0:
+            self.tabs.removeTab(self.tabs.indexOf(self.placement))
+        self.statusBar().showMessage("Opening workspace…")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.current_file = state["setup_file"] if os.path.isfile(state["setup_file"]) else ""
+            part("Setup", lambda: self.apply_config(cfg))
+            part("Measurement", lambda: self.meas.set_state(state["measurement"], arrays))
+            part("Data Viewer", lambda: self.viewer.set_state(state["viewer"]))
+            part("Modal Fitting", lambda: self.modal.set_state(state["modal"]))
+            done = []
+
+            def once():
+                if not done:
+                    done.append(True)
+                    finish()
+            try:
+                self.shapes.set_state(state["shapes"], lambda: QTimer.singleShot(0, once))
+            except Exception as e:
+                problems.append(f"Mode Shapes: {e}")
+                if self.shapes._job is None:
+                    QTimer.singleShot(0, once)
+        finally:
+            QApplication.restoreOverrideCursor()
+
     # ------------------------------------------------------------------ measurement
     def start_measurement(self):
         cfg = self.gather_config()
@@ -563,6 +733,9 @@ class MainWindow(QMainWindow):
             self.worker.stop()
             self.thread.quit()
             self.thread.wait(15000)
+        elif self.workspace_file and not self._may_replace("Quit"):
+            ev.ignore()
+            return
         self.modal.shutdown()
         if self.placement is not None:
             self.placement.shutdown()

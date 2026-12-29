@@ -30,6 +30,7 @@ from .harmonic_sweep import HarmonicSweepView
 from .harmonics_view import HarmonicsView
 from .plots import DualAxisPlot, FRFStack, export_dialog
 from .colors import C, SOLID
+from .widget_state import restore, values
 
 NONE_ITEM = "(none)"
 SRC_COMPUTED = "Recomputed from TDMS"
@@ -46,12 +47,12 @@ class ViewerTab(QWidget):
         # ---------------- folder / run selection
         self.folder = QLineEdit()
         self.folder.setPlaceholderText("A run folder, or a folder containing run folders")
-        self.folder.returnPressed.connect(self.rescan)
+        self.folder.returnPressed.connect(lambda: self.rescan())
         browse = QToolButton()
         browse.setText("…")
         browse.clicked.connect(self._browse)
         rescan = QPushButton("↻ Scan")
-        rescan.clicked.connect(self.rescan)
+        rescan.clicked.connect(lambda: self.rescan())
         self.run_sel = QComboBox()
         self.run_sel.currentIndexChanged.connect(self._load_run)
         self.summary = QLabel("Choose a folder to view saved results.")
@@ -257,7 +258,65 @@ class ViewerTab(QWidget):
         self.folder.setText(folder)
         self.rescan()
 
-    def rescan(self):
+    # ------------------------------------------------------------------ workspace
+    def _look(self) -> dict:
+        """In the order in which they depend on each other."""
+        return {**{f"est_{k}": cb for k, cb in self.est_cb.items()}, "quantity": self.qty, "source": self.frf_src,
+                "response": self.frf_sel, "realization": self.real_sel, "blocks": self.src_sel, "lower": self.lower,
+                "a": self.ch_a, "b": self.ch_b, "spectrum": self.spec_sel, "log": self.spec_log, "page": self.sub}
+
+    def _run_rows(self) -> list:
+        return [{k: v for k, v in r.items() if k != "_w"} for r in self.rows]
+
+    def state(self) -> dict:
+        own = self.run is None or self.run.harmonic or self.run.pq
+        return {"folder": self.folder.text(), "run": os.path.abspath(self.run_sel.currentData()) if self.run else "",
+                "channels": None if own else self._run_rows(), "compare": self.compare.state(), "look": values(self._look())}
+
+    def set_state(self, d: dict):
+        self.folder.setText(d["folder"])
+        if d["run"] and os.path.isdir(d["run"]):
+            self.rescan(d["run"])
+            new = d["channels"]
+            old = self._run_rows()
+            if new and new != old and [r["key"] for r in new] == [r["key"] for r in old]:
+                self.rows = [dict(r) for r in new]      # another reference or other labels
+                self._fill_table()
+                self._apply_rows()
+            restore(self._look(), d["look"])
+        else:
+            self._clear()
+            self.summary.setText("Choose a folder to view saved results.")
+        self.compare.set_state(d["compare"])
+        if d["run"] and not os.path.isdir(d["run"]):
+            raise ValueError(f"{d['run']} was not found.")
+
+    def _clear(self):
+        self.run, self.computed = None, None
+        self.run_sel.blockSignals(True)
+        self.run_sel.clear()
+        self.run_sel.blockSignals(False)
+        self.frf_sel.clear()
+        self.real_sel.clear()
+        self.frf_plot.clear()
+        for x in (self.frf_src, self.ch_a, self.ch_b, self.spec_sel):
+            x.blockSignals(True)
+            x.clear()
+            x.blockSignals(False)
+        self.rows, self._data = [], None
+        self.ch_table.setRowCount(0)
+        for t in (self.ch_mode, self.ch_status, self.t_title, self.s_title, self.frf_info):
+            t.setText("")
+        for p in (self.t_plot, self.s_plot):
+            p.set_curves([], [])
+        self.t_plot.clear_decorations()
+        self.harm.clear()
+        self.v_strobe.clear()
+        self.sweep.clear("")
+        self.sub.setCurrentIndex(0)
+
+    def rescan(self, select: str = ""):
+        """select: the run to show instead of the first one."""
         runs = find_runs(self.folder.text().strip())
         self.compare.set_runs(runs)
         self.run_sel.blockSignals(True)
@@ -265,6 +324,11 @@ class ViewerTab(QWidget):
         for r in runs:
             suite = detect_suite(r)
             self.run_sel.addItem((f"[{suite}] " if suite else "") + os.path.basename(os.path.normpath(r)), r)
+        if select and self.run_sel.findData(select) < 0 and runs:
+            i = next((i for i, r in enumerate(runs) if os.path.abspath(r) == os.path.abspath(select)), 0)
+            self.run_sel.setCurrentIndex(i)
+        elif select:
+            self.run_sel.setCurrentIndex(self.run_sel.findData(select))
         self.run_sel.blockSignals(False)
         if not runs:
             self.run = None
