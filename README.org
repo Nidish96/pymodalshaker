@@ -798,11 +798,13 @@ RFP, IRFP, LSCE/PTD, ERA, the subspace method and the refinement are independent
 The /Mode Shapes/ tab shows the modes picked in /Modal Fitting/ (or saved ones: /More → Open saved modes.../) on
 the structure.
 1. *FE model* (optional): /Open FE result.../ reads the mesh, its groups and the mode shapes from a MED file
-   (=.rmed=, =.med=) of Code_Aster / Salome-Meca; dropping the file works too. For solid meshes the program asks
-   whether to import only the surface.
+   (=.rmed=, =.med=) of Code_Aster / Salome-Meca; dropping the file works too. For 3-D solid meshes the program asks
+   whether to import only the surface results.
 2. *Sensors*: every node of the test has a row in the table.
    - With an FE model: /Click on model/ places them one after the other, and /Add/ takes a node group or FE node
-     numbers. /Edit → Number around X, Y, Z/ and /Reverse numbering/ put the numbers in the order of the test.
+     numbers. /Order → Around X, Y, Z/ and /Reverse/ put the numbers in the order of the test.
+   - Drag rows to reorder them, or number the sensors by clicking them on the model (/Order/). Delete, the right
+     mouse button and Ctrl+Z (undo) work in the table and on the model. The same holds for the /Sensor Placement/ tab.
    - Without one: type the coordinates or paste them (node, x, y, z). /Lines/ (1-2-3-1) and /Faces/ (1-2-3-4)
      connect the nodes.
    - /Lines → Draw/: click the test nodes one after the other to connect them with tracelines; they move with every
@@ -812,16 +814,36 @@ the structure.
    - /Local axes/: /Normal = X/ makes the outward surface normal the local X of the sensor, so a channel labelled
      1+X measured along the normal of node 1. Another local axis is the direction in the surface closest to
      global Z. /Flip/ turns the normal inwards; global axes and any custom axes are possible as well.
+   - /Inputs/: where the shaker or hammer acts, as 1-X (node and local axis) or 5(0, 0, -1) (global direction), or
+     with /Click/ on the model.
+   - /More → Save node list.../ and /Load node list.../: sensors and inputs as CSV.
 3. *Expansion*: tick the FE modes that build the expanded shapes, or type them (7-10, 14). The automatic choice
    is the first elastic modes, half as many as there are measured directions. /Match/ is the MAC between the
    measured and the expanded shape at the sensors.
 4. *Display*: geometry, test shape, expanded shape, overlay of both, or FE mode, animated. The MAC panel compares
    test and FE modes; click on a cell to see both.
 5. *Save*: shapes with their mesh as =.vtu= (ParaView) or =.uff= (datasets 15, 82, 55), a picture, and the
-   geometry (/More → Save geometry.../) to use it again.
+   geometry (/More → Save geometry.../) to use it again. For 3-D solids the program asks whether
+   to save the expanded shapes on the full model or on the surface.
 
 The 3-D view needs OpenGL 2 or newer; without it the tab still calculates and saves. The workflow follows
 [[https://github.com/Nidish96/SDynPy-WorkBench][SDynPy WorkBench]].
+
+* Sensor placement
+/Tools → Sensor placement wizard.../ opens tab 0. It uses the FE model of the /Mode Shapes/ tab; a file opened in
+one of the two tabs is there in the other as well.
+
+1. Open an FE result with mode shapes and tick the modes to measure (default: the first ten elastic ones).
+2. Set the number of sensors, what they measure (surface normal, X, Y, Z, best axis, triaxial), where they can be
+   mounted and their smallest distance.
+3. /Estimate sensor locations/: effective independence (Kammer 1991; default), the same weighted by response, QR
+   decomposition (Schedlinski & Link 1996) or MinMAC (Carne & Dohrmann 1995). The tab shows the sensors on the model,
+   the AutoMAC, and what other numbers of sensors would give.
+4. Drag, add, delete, reorder or edit sensors; the quality follows at once. /What am I looking at?/ explains the plots. Sensors ticked at /Keep/ stay in the next estimate.
+5. /Inputs/: add the shaker or hammer positions with the direction of the force. The mode table then shows how well
+   they excite each mode, and the colours where an input excites all of them. /Sensor at input/ adds the drive point.
+6. /Use in tab 6/ makes them the test nodes there. /Save list.../ and /Load list.../ keep sensors and inputs as a CSV
+   file, which both tabs read. Text files with FE node numbers, or with node, x, y, z, work as well.
 
 * Project layout
 #+begin_example
@@ -842,8 +864,10 @@ pymodalshaker/
   results.py       reading saved runs back: FRFs, spectra, harmonics, re-processing (Data Viewer)
   modal.py         modal fitting: indicator functions, pole solvers, mode shapes, saving (Qt-free)
   fe.py            MED files, sensor axes, SEREP expansion, MAC, saving shapes (Qt-free)
+  placement.py     optimal sensor placement, excitation by the inputs (Qt-free)
+  nodelist.py      lists of sensors and inputs as CSV (Qt-free)
   export.py        UFF 58 (pyuff) and TDMS (npTDMS) writers
-  gui/             PySide6 tabs, main window, shared plot widgets & image export,
+  gui/             PySide6 tabs, main window, shared plot widgets, sensor table & image export,
                    light/dark theme (theme.py) and the colours of both themes (colors.py)
 #+end_example
 
@@ -852,6 +876,10 @@ pymodalshaker/
 Modal Fitting tab: indicator functions, stabilization diagram, mode shapes with synthesized FRFs,
 six pole solvers, nonlinear refinement, relabelling of node IDs.
 Mode Shapes tab: FE results from MED files, sensors with local axes, animated shapes, SEREP expansion, MAC.
+Sensor placement wizard (Tools menu): estimates good sensor places from the FE modes; sensors can be moved and edited.
+Sensors can be reordered, selected and deleted in the table and on the model, with undo and redo (both tabs).
+Inputs (shaker, hammer) with directions, and lists of sensors and inputs as CSV, in both tabs.
+Expanded shapes of solids can be saved on the full model, with its volume elements, or on the surface.
 Switching between light and dark mode recolours all tabs again (it did not with Qt 6.12).
 
 ** 0.1.0b1 (4 November 2026) --- first beta

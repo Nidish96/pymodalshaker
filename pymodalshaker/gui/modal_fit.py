@@ -93,7 +93,7 @@ class _FillButton(QPushButton):
     def start(self):
         self.finish()
         self._x = self._target = 0.0
-        self.setMinimumHeight(self.height())        # the filled style is a little lower
+        self.setMinimumHeight(self.sizeHint().height())     # the filled style is a little lower
         self._wait.start()
 
     def set_progress(self, x: float):

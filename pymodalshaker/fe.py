@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -140,6 +140,8 @@ class FEModel:
     kept: Optional[np.ndarray] = None   # positions in the file if only the surface was imported
     n_file: int = 0                     # nodes in the file
     note: str = ""
+    cells: Dict[str, np.ndarray] = field(default_factory=dict)      # volume elements, {MED type: (n, nodes)}
+    modes_path: str = ""                # file of the mode shapes
 
     def __post_init__(self):
         self._order = np.argsort(self.ids)
@@ -167,7 +169,7 @@ class FEModel:
                        Surface(new[self.surface.tris], new[self.surface.edges]), new[self.lines],
                        np.ones(len(keep), bool), self.solid, {k: v for k, v in groups.items() if v.size},
                        np.zeros((0, 3), int), self.freqs, None if self.phi is None else self.phi[:, keep],
-                       self.fieldname, self.fields, keep, self.n_file, self.note)
+                       self.fieldname, self.fields, keep, self.n_file, self.note, modes_path=self.modes_path)
 
 
 def _text(x) -> str:
@@ -296,7 +298,7 @@ def _hdf(path):
         raise ValueError(f"{os.path.basename(path)} is not a MED file (HDF5).") from e
 
 
-def read_med(path: str, progress=None) -> FEModel:
+def read_med(path: str, progress=None, modes: bool = True) -> FEModel:
     """Mesh, groups and (if present) mode shapes of a MED file. Raises ValueError without a mesh.
     progress(x): called with 0…1."""
     tell = progress or (lambda x: None)
@@ -344,8 +346,10 @@ def read_med(path: str, progress=None) -> FEModel:
         tell(0.5)
         note = f"Not drawn: elements of type {', '.join(skipped)}." if skipped else ""
         model = FEModel(path, name, points, ids, surface, lines, on, solid, {k: v for k, v in merged.items() if v.size},
-                        shells, n_file=n, note=note)
-        _attach(f, model, None, lambda x: tell(0.5 + 0.5 * x))
+                        shells, n_file=n, note=note, cells={t: c for t, c in cells.items() if _TYPES[t][0] == 3},
+                        modes_path=path)
+        if modes:
+            _attach(f, model, None, lambda x: tell(0.5 + 0.5 * x))
     return model
 
 
@@ -373,8 +377,10 @@ def _families(f, mesh: str) -> Dict[int, List[str]]:
     return out
 
 
-def _attach(f, model: FEModel, fieldname: Optional[str] = None, progress=None) -> bool:
-    """Read the mode shapes of an open file into `model`. False if there is no displacement field."""
+def _attach(f, model: FEModel, fieldname: Optional[str] = None, progress=None,
+            only: Optional[Sequence[int]] = None) -> bool:
+    """Read the mode shapes of an open file into `model`. False if there is no displacement field.
+    only: read just these modes, in this order."""
     found = []
     for name in f.get("CHA", {}):
         g = f["CHA"][name]
@@ -396,7 +402,8 @@ def _attach(f, model: FEModel, fieldname: Optional[str] = None, progress=None) -
     g, N = f["CHA"][name], model.n_file
     keep = np.arange(N) if model.kept is None else model.kept
     phi, freqs = [], []
-    for s in sorted(steps, key=lambda s: (int(np.asarray(g[s].attrs.get("NDT", 0)).ravel()[0]), s)):
+    steps = sorted(steps, key=lambda s: (int(np.asarray(g[s].attrs.get("NDT", 0)).ravel()[0]), s))
+    for s in steps if only is None else [steps[k] for k in only]:
         full = np.zeros((N, 3))
         for prof in g[s]["NOE"]:
             q = g[s]["NOE"][prof]
@@ -415,7 +422,7 @@ def _attach(f, model: FEModel, fieldname: Optional[str] = None, progress=None) -
                     full[at, k] = v[w]
         phi.append(full[keep])
         if progress is not None:
-            progress(len(phi) / len(steps))
+            progress(len(phi) / len(steps if only is None else only))
         freqs.append(float(np.asarray(g[s].attrs.get("PDT", 0)).ravel()[0]))
     model.phi, model.freqs, model.fieldname = np.array(phi), np.array(freqs), name
     return True
@@ -424,7 +431,49 @@ def _attach(f, model: FEModel, fieldname: Optional[str] = None, progress=None) -
 def read_med_modes(path: str, model: FEModel, fieldname: Optional[str] = None, progress=None) -> bool:
     """Mode shapes for an already loaded mesh from another file. False if the file has none."""
     with _hdf(path) as f:
-        return _attach(f, model, fieldname, progress)
+        found = _attach(f, model, fieldname, progress)
+    if found:
+        model.modes_path = path
+    return found
+
+
+def full_model(m: FEModel, modes: Sequence[int], progress=None) -> FEModel:
+    """The whole mesh with only these modes, read again if just the surface of it was imported. ValueError if the
+    files are not there any more or have changed."""
+    tell, modes = progress or (lambda x: None), list(modes)
+    if m.kept is None:
+        return replace(m, phi=m.phi[modes], freqs=m.freqs[modes])
+    for p in (m.path, m.modes_path):
+        if not os.path.isfile(p):
+            raise ValueError(f"The full model needs the FE file again, but {p} is not there any more.")
+    full = read_med(m.path, lambda x: tell(0.6 * x), modes=False)
+    same = len(full.points) == m.n_file and np.array_equal(full.ids[m.kept], m.ids) \
+        and np.allclose(full.points[m.kept], m.points, atol=1e-9 * m.size)
+    if same:
+        try:
+            with _hdf(m.modes_path) as f:
+                same = _attach(f, full, m.fieldname, lambda x: tell(0.6 + 0.4 * x), modes)
+        except (IndexError, KeyError):
+            same = False
+    if not same or not np.allclose(full.phi[:, m.kept], m.phi[modes], atol=1e-9 * (np.abs(m.phi[modes]).max() or 1)):
+        raise ValueError("The FE file has changed since it was opened. Open it again first.")
+    return full
+
+
+def save_expanded(path: str, m: FEModel, exp: "Expansion", f, zeta, full: bool, progress=None) -> None:
+    """Expanded shapes on the whole mesh with its volume elements, or on the surface."""
+    tell = progress or (lambda x: None)
+    if full:
+        m = full_model(m, exp.basis, lambda x: tell(0.6 * x))
+        phi = np.tensordot(exp.q.T, m.phi, axes=1)
+    else:
+        if m.solid and m.kept is None:
+            m = m.only_surface()
+        phi = np.tensordot(exp.q.T, m.phi[exp.basis], axes=1)
+    volumes = vtk_volumes(m.points, m.cells) if full and path.lower().endswith(".vtu") else None
+    tris = m.shells if volumes else m.surface.tris              # the skin belongs to the volumes
+    save_shapes(path, m.points, m.ids, tris, m.lines, phi, f, zeta, os.path.basename(m.path), volumes,
+                lambda x: tell(0.6 + 0.4 * x) if full else tell(x))
 
 
 def rigid_body_modes(freqs: np.ndarray) -> int:
@@ -665,6 +714,47 @@ def format_chains(chains: Sequence[Sequence[int]]) -> str:
     return ", ".join("-".join(map(str, c)) for c in chains)
 
 
+def parse_inputs(text: str) -> List[Tuple[int, object]]:
+    """'1-X, 5(0, 0, -1)' -> [(1, "-X"), (5, (0.0, 0.0, -1.0))]: test node with a local axis or a global vector."""
+    out, rest = [], text.replace("−", "-").replace("–", "-").strip()
+    while rest:
+        g = re.match(r"(\d+)\s*(?:([+-]?)\s*([XYZxyz])|\(([^)]*)\))\s*(?:[,;\n]\s*|$)", rest)
+        v = None
+        if g and g[4] is not None:
+            try:
+                v = tuple(float(x) for x in re.split(r"[,;\s]+", g[4].strip()))
+            except ValueError:
+                g = None
+            if g and (len(v) != 3 or not np.isfinite(v).all() or not any(v)):
+                g = None
+        if not g:
+            raise ValueError(f"Input '{rest[:30]}': write the node and the direction, like 1-X or 5(0, 0, -1).")
+        out.append((int(g[1]), v or (g[2] or "+") + g[3].upper()))
+        rest = rest[g.end():]
+    return out
+
+
+def format_inputs(inputs: Sequence[Tuple[int, object]]) -> str:
+    return ", ".join(f"{n}{d}" if isinstance(d, str) else f"{n}({', '.join(f'{x:.4g}' for x in d)})" for n, d in inputs)
+
+
+def input_axis(d, axes: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """Global unit vector of an input of parse_inputs; None if the node has no axes."""
+    if isinstance(d, str):
+        return None if axes is None else (-1 if d[0] == "-" else 1) * axes[AXES.index(d[1])]
+    return np.array(d) / np.linalg.norm(d)
+
+
+def name_input(v: np.ndarray, axes: Optional[np.ndarray]):
+    """The local axis along the global vector v, or the vector."""
+    if axes is not None:
+        c = axes @ v
+        k = int(np.argmax(np.abs(c)))
+        if abs(c[k]) > 0.9999:
+            return ("-" if c[k] < 0 else "+") + AXES[k]
+    return tuple(round(float(x), 6) + 0.0 for x in v)
+
+
 def cut(chains: Sequence[Sequence[int]], a: int, b: int) -> Optional[List[List[int]]]:
     """The chains without the line a-b; None if there is no such line."""
     out, found = [], False
@@ -689,26 +779,66 @@ def ring_order(points: np.ndarray, axis: int = 2) -> np.ndarray:
 
 
 # ============================================================================= saving
-def save_shapes(path: str, points, ids, tris, lines, phi, f, zeta, name: str = "") -> None:
-    """Shapes phi (n_modes, N, 3) with their mesh: .vtu (ParaView) or .uff (datasets 15, 82 and 55)."""
+# VTK: for the number of corners the order of the corners that turns an element inside out, its edges and faces in
+# the order of their middle nodes, and the cell type for every number of nodes
+_VTK = {4: ((0, 2, 1, 3), [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)], {4: 10, 10: 24}),
+        5: ((0, 3, 2, 1, 4), [(0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (1, 4), (2, 4), (3, 4)], {5: 14, 13: 27}),
+        6: ((0, 2, 1, 3, 5, 4), [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (0, 3), (1, 4), (2, 5),
+                                 (0, 1, 4, 3), (1, 2, 5, 4), (2, 0, 3, 5)], {6: 13, 15: 26, 18: 32}),
+        8: ((0, 3, 2, 1, 4, 7, 6, 5), [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5),
+                                       (2, 6), (3, 7), (0, 3, 7, 4), (1, 2, 6, 5), (0, 1, 5, 4), (3, 2, 6, 7),
+                                       (0, 1, 2, 3), (4, 5, 6, 7), tuple(range(8))], {8: 12, 20: 25, 27: 29})}
+
+
+def vtk_volumes(points: np.ndarray, cells: Dict[str, np.ndarray]) -> List[Tuple[int, np.ndarray]]:
+    """Volume elements in the node order of VTK: [(cell type, (n, nodes))]. Orientation and middle nodes are found
+    from the coordinates, because MED files number the elements the other way round."""
+    out = []
+    for t, c in cells.items():
+        nc = _TYPES[t][1]
+        turn, middles, kinds = _VTK[nc]
+        X = points[c[:, :nc]]
+        base = {4: 3, 5: 4, 6: 3, 8: 4}[nc]
+        normal = np.cross(X[:, 1] - X[:, 0], X[:, 2] - X[:, 0]) if base == 3 else \
+            np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 1])
+        up = np.einsum("nd,nd->n", normal, X[:, base:].mean(axis=1) - X[:, :base].mean(axis=1)) > 0
+        for part, order in ((c[up], tuple(range(nc))), (c[~up], turn)):
+            if not len(part):
+                continue
+            corners, extra = part[:, order], part[:, nc:]
+            if extra.shape[1]:
+                some = slice(None, None, max(1, len(part) // 2000))
+                P, Q = points[corners[some]], points[extra[some]]
+                d = np.array([np.linalg.norm(Q - P[:, list(e)].mean(axis=1)[:, None], axis=2).mean(axis=0)
+                              for e in middles[:extra.shape[1]]])
+                at = np.argmin(d, axis=1)
+                corners = np.hstack([corners, extra[:, at]]) if len(set(at)) == len(at) else corners
+            out.append((kinds[corners.shape[1]], corners))
+    return out
+
+
+def save_shapes(path: str, points, ids, tris, lines, phi, f, zeta, name: str = "", volumes=None, progress=None) -> None:
+    """Shapes phi (n_modes, N, 3) with their mesh: .vtu (ParaView) or .uff (datasets 15, 82 and 55).
+    volumes: see vtk_volumes(), only for .vtu."""
     if path.lower().endswith(".vtu"):
-        _save_vtu(path, points, ids, tris, lines, phi, f)
+        _save_vtu(path, points, ids, tris, lines, phi, f, volumes or [], progress or (lambda x: None))
     else:
         _save_uff(path, points, ids, tris, lines, phi, f, zeta, name)
 
 
-def _save_vtu(path, points, ids, tris, lines, phi, f):
+def _save_vtu(path, points, ids, tris, lines, phi, f, volumes, tell):
     def arr(name, a, n=1, kind="Float64"):
         a = np.asarray(a)
         text = "\n".join(" ".join((f"{x:.9g}" if kind == "Float64" else str(int(x))) for x in row)
                          for row in a.reshape(-1, n))
         return f'<DataArray type="{kind}" Name="{name}" NumberOfComponents="{n}" format="ascii">\n{text}\n</DataArray>\n'
-    cells = [("5", 3, np.asarray(tris).reshape(-1, 3)), ("3", 2, np.asarray(lines).reshape(-1, 2))]
+    cells = [(t, c.shape[1], c) for t, c in volumes] + \
+        [(5, 3, np.asarray(tris).reshape(-1, 3)), (3, 2, np.asarray(lines).reshape(-1, 2))]
     if not sum(len(c) for *_, c in cells):
-        cells = [("1", 1, np.arange(len(points)).reshape(-1, 1))]
+        cells = [(1, 1, np.arange(len(points)).reshape(-1, 1))]
     conn = np.concatenate([c.ravel() for *_, c in cells])
     size = np.concatenate([np.full(len(c), k) for _, k, c in cells])
-    kind = np.concatenate([np.full(len(c), int(t)) for t, _, c in cells])
+    kind = np.concatenate([np.full(len(c), t) for t, _, c in cells])
     with open(path, "w", encoding="utf-8") as fh:
         fh.write('<?xml version="1.0"?>\n<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">\n'
                  f'<UnstructuredGrid>\n<Piece NumberOfPoints="{len(points)}" NumberOfCells="{len(size)}">\n<PointData>\n')
@@ -718,6 +848,7 @@ def _save_vtu(path, points, ids, tris, lines, phi, f):
             fh.write(arr(tag, np.real(v), 3))
             if np.abs(np.imag(v)).max() > 1e-6 * np.abs(v).max():
                 fh.write(arr(tag + "_imag", np.imag(v), 3))
+            tell((k + 1) / (len(phi) + 1))
         fh.write("</PointData>\n<Points>\n" + arr("Points", points, 3) + "</Points>\n<Cells>\n")
         fh.write(arr("connectivity", conn, 1, "Int64") + arr("offsets", np.cumsum(size), 1, "Int64")
                  + arr("types", kind, 1, "UInt8"))

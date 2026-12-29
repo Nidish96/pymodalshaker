@@ -11,22 +11,24 @@ from __future__ import annotations
 import json
 import os
 import re
+from dataclasses import replace
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, Qt, QThreadPool, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QPalette, QShortcut
+from PySide6.QtCore import QEvent, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
                                QMenu, QMessageBox, QPushButton, QSlider, QSplitter, QTableWidget, QTableWidgetItem,
-                               QToolButton, QVBoxLayout, QWidget)
+                               QVBoxLayout, QWidget)
 
-from .. import fe, modal
+from .. import fe, modal, nodelist
 from . import view3d
 from .colors import C
 from .modal_fit import _Cancelled, _FillButton, _Job
-from .view3d import LINES, POINTS, TRIANGLES, View3D
+from .sensor_table import History, SensorTable, keep_scroll
+from .view3d import LINES, POINTS, TRIANGLES, View3D, arrow, arrow_label
 
 NODE, FE, AXES, FLIP, X = 0, 1, 2, 3, 4                         # columns of the sensor table
 GEOMETRY, TEST, EXPANDED, OVERLAY, FEM = range(5)               # displays
@@ -65,6 +67,10 @@ class _AxesDialog(QDialog):
 
 
 class ModeShapesTab(QWidget):
+    model_changed = Signal()                            # another FE model, or other modes or normals of the same one
+    loading = Signal(bool)                              # an FE file is being read (True), or no longer
+    load_progress = Signal(float)
+
     def __init__(self, source, parent=None):
         """source: the Modal Fitting tab (attributes fit, data; signal fit_changed)."""
         super().__init__(parent)
@@ -88,6 +94,7 @@ class ModeShapesTab(QWidget):
         self._then = None
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
+        self.history = History()
         self.view: Optional[View3D] = None              # made when the tab is shown for the first time
 
         split = QSplitter(Qt.Horizontal)
@@ -140,9 +147,9 @@ class ModeShapesTab(QWidget):
         self.b_fe = _FillButton("Open FE result…")
         self.b_fe.setToolTip("Mesh, groups and mode shapes from a MED file (.rmed, .med) of Code_Aster / Salome-Meca.\n"
                              "You can also drop the file here.")
-        self.b_fe.clicked.connect(self._browse_fe)
+        self.b_fe.clicked.connect(lambda: self._browse_fe())
         self.b_more, m = self._menu_button("More")
-        self.a_modes = m.addAction("Add FE modes from another file…", self._browse_modes)
+        self.a_modes = m.addAction("Add FE modes from another file…", lambda: self._browse_modes())
         self.a_as_mesh = m.addAction("Shell normals as in the mesh")
         self.a_as_mesh.setCheckable(True)
         self.a_as_mesh.setToolTip("Off: the normals of shells point away from the centre of the part")
@@ -151,6 +158,11 @@ class ModeShapesTab(QWidget):
         m.addSeparator()
         m.addAction("Open geometry…", self._browse_geometry).setToolTip("Sensors, lines and FE model saved here before")
         m.addAction("Save geometry…", self._save_geometry)
+        m.addAction("Load node list…", self._browse_list).setToolTip(
+            "Sensors and inputs from a list saved here or in tab 0, or from a text file with FE node numbers\n"
+            "or with node, x, y, z. It replaces the sensors; Undo brings them back.")
+        self.a_list = m.addAction("Save node list…", self._save_list)
+        self.a_list.setToolTip("Sensors and inputs as CSV")
         m.addSeparator()
         m.addAction("Open saved modes…", self._browse_saved).setToolTip(
             "Use a modal model saved in the Modal Fitting tab (.json) instead of the modes picked there now")
@@ -158,8 +170,9 @@ class ModeShapesTab(QWidget):
         self.fe_info, self.test_info = QLabel(wordWrap=True), QLabel(wordWrap=True)
 
         # sensors
-        self.t_sens = t = self._table(["Node", "FE node", "Local axes", "Flip", "X", "Y", "Z"])
-        for c, tip in ((NODE, "Node number in the test. Typing a number that is taken swaps the two."),
+        self.t_sens = t = SensorTable(["Node", "FE node", "Local axes", "Flip", "X", "Y", "Z"], lambda: self._pos)
+        for c, tip in ((NODE, "Node number in the test. Typing a number that is taken swaps the two.\n"
+                              "Drag a row to give its sensor another number; the numbers in between move on."),
                        (FE, "Node number in the FE mesh"),
                        (AXES, "Which local axis is the outward surface normal. A sensor labelled 1+X measured along the "
                               "local X of node 1.\nAnother local axis is the direction in the surface closest to global Z."),
@@ -168,34 +181,41 @@ class ModeShapesTab(QWidget):
             t.horizontalHeaderItem(c).setToolTip(tip)
         t.itemChanged.connect(self._sensor_edited)
         t.itemSelectionChanged.connect(self._draw)
-        QShortcut(QKeySequence.Delete, t, self._remove_sensors, context=Qt.WidgetShortcut)
+        t.remove.connect(self._remove_sensors)
+        t.reordered.connect(self._renumber)
+        t.undo.connect(self._undo)
+        t.ordering.connect(self._order_mode)
+        t.m_order.addSeparator()
+        t.m_order.addAction("Close gaps: 1, 2, 3, …", self._close_gaps).setToolTip(
+            "Number without gaps in the present order. The lines follow.")
+        t.install(self)
         QShortcut(QKeySequence.Paste, t, self._paste, context=Qt.WidgetShortcut)
         self.b_pick = QPushButton("Click on model")
         self.b_pick.setCheckable(True)
-        self.b_pick.setToolTip("Click on the mesh to place the next test node; click on a sensor to remove it")
+        self.b_pick.setToolTip("Click on the mesh to place the next test node; click on a sensor to remove it, drag it to "
+                               "move it")
         self.b_pick.toggled.connect(self._pick_mode)
         self.b_add, self.m_add = self._menu_button("Add")
         self.m_add.aboutToShow.connect(self._fill_add_menu)
-        self.b_edit, m = self._menu_button("Edit", "Applies to the selected sensors, or to all if fewer than two are "
+        self.b_edit, m = self._menu_button("Axes", "Applies to the selected sensors, or to all if fewer than two are "
                                                    "selected")
-        sub = m.addMenu("Local axes")
         for name in fe.FRAMES[:-1]:
-            sub.addAction(name, lambda n=name: self._set_frames(n))
+            m.addAction(name, lambda n=name: self._set_frames(n))
+        m.addSeparator()
         m.addAction("Flip normals", self._flip)
-        m.addSeparator()
-        for k, a in enumerate("XYZ"):
-            m.addAction(f"Number around {a}", lambda k=k: self._number_ring(k)).setToolTip(
-                f"Give the node numbers in the order of the angle around the {a} axis (right-hand rule),\n"
-                "starting with the selected sensor")
-        m.addAction("Reverse numbering", self._reverse).setToolTip("The other way round, starting with the same sensor")
-        m.addSeparator()
-        m.addAction("Remove selected", self._remove_sensors)
-        m.addAction("Remove all", lambda: self._set_sensors([]))
         self.lines, self.faces = QLineEdit(), QLineEdit()
         self.lines.setPlaceholderText("1-2-3-4-1, 5-6")
         self.lines.setToolTip("Lines between test nodes: node numbers with dashes, several lines with commas")
         self.faces.setPlaceholderText("1-2-3, 1-3-4-5")
         self.faces.setToolTip("Surfaces between test nodes, for the drawing and for the outward normals")
+        self.inputs = QLineEdit()
+        self.inputs.setToolTip("Where the shaker or hammer acts: test node and local axis, like 1-X, or a global direction,\n"
+                               "like 5(0, 0, -1); several with commas. Empty: the references of the\nmeasurement, if there are at most three.")
+        self.inputs.editingFinished.connect(lambda: self._everything())
+        self.b_input = QPushButton("✎ Click")
+        self.b_input.setCheckable(True)
+        self.b_input.setToolTip("Click on a test node or on the mesh, then choose the direction of the force")
+        self.b_input.toggled.connect(self._input_mode)
         self.b_line, self.b_face = QPushButton("✎ Draw"), QPushButton("✎ Draw")
         self.b_line.setToolTip("Click the test nodes one after the other to connect them. Click the last node again, "
                                "right-click or press Esc\nto end the line; Backspace takes the last node back. "
@@ -258,11 +278,12 @@ class ModeShapesTab(QWidget):
         v.setContentsMargins(0, 0, 4, 0)
         v.addLayout(self._row(self.b_fe, self.b_more))
         v.addWidget(self.fe_info)
-        v.addWidget(QLabel("<b>Sensors</b>"))
+        v.addLayout(self.t_sens.heading("<b>Sensors</b>"))
         v.addWidget(self.t_sens, 1)
         v.addLayout(self._row(self.b_pick, self.b_add, self.b_edit))
         v.addLayout(self._row("Lines", self.lines, self.b_line, loop))
         v.addWidget(self.face_row)
+        v.addLayout(self._row("Inputs", self.inputs, self.b_input))
         low = QWidget()
         v = QVBoxLayout(low)
         v.setContentsMargins(0, 0, 4, 0)
@@ -317,7 +338,9 @@ class ModeShapesTab(QWidget):
         self.b_mac.setChecked(True)
         self.b_mac.setToolTip("Modal assurance criterion between the test and the FE modes")
         self.b_mac.toggled.connect(self._draw_mac)
-        self.b_save, m = self._menu_button("💾 Save")
+        self.b_save, m = _FillButton("💾 Save"), QMenu(self)
+        m.setToolTipsVisible(True)
+        self.b_save.setMenu(m)
         self.a_exp = m.addAction("Expanded shapes…", lambda: self._save_shapes("expanded"))
         self.a_test = m.addAction("Test shapes…", lambda: self._save_shapes("test"))
         m.addAction("Picture…", self._save_picture)
@@ -413,17 +436,24 @@ class ModeShapesTab(QWidget):
         self.view.clicked.connect(self._view_clicked)
         self.view.finished.connect(self._end_trace)
         self.view.undone.connect(self._undo_trace)
+        self.view.grabbed.connect(self._grabbed)
+        self.view.tapped.connect(self._tapped)
+        self.view.moved.connect(self._moved)
+        self.view.dropped.connect(lambda: self._everything())
+        self.t_sens.install_view(self.view)
         self.view_lay.addWidget(self.view)
         self._bounds()
         self._draw()
 
     def dragEnterEvent(self, ev):
-        if any(u.toLocalFile().lower().endswith((".rmed", ".med", ".mmed", ".json")) for u in ev.mimeData().urls()):
+        if any(u.toLocalFile().lower().endswith((".rmed", ".med", ".mmed", ".json", ".csv", ".txt")) for u in ev.mimeData().urls()):
             ev.acceptProposedAction()
 
     def dropEvent(self, ev):
         path = ev.mimeData().urls()[0].toLocalFile()
-        QTimer.singleShot(0, lambda: self.open_json(path) if path.lower().endswith(".json") else self.open_fe(path))
+        kind = path.lower()
+        QTimer.singleShot(0, lambda: self.open_json(path) if kind.endswith(".json") else
+                          self.load_list(path) if kind.endswith((".csv", ".txt")) else self.open_fe(path))
 
     def shutdown(self):
         if self._job is not None:
@@ -436,31 +466,40 @@ class ModeShapesTab(QWidget):
     def _dir(self) -> str:
         return os.path.dirname(self.model.path) if self.model else (self.source.data.folder if self.source.data else "")
 
-    def _browse_fe(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Open FE result", self._dir(), MED_FILTER)
+    def _browse_fe(self, parent: Optional[QWidget] = None):
+        p, _ = QFileDialog.getOpenFileName(parent or self, "Open FE result", self._dir(), MED_FILTER)
         if p:
             self.open_fe(p)
 
-    def _run(self, fn, then):
-        """fn(progress=...) in the background, then then(result)."""
-        self._then = then
+    def _run(self, fn, then, saving: bool = False):
+        """fn(progress=...) in the background, then then(result). saving: a file is written, not read."""
+        self._then, self._saving = then, saving
         self._job = _Job(fn, {})
-        self._job.signals.progress.connect(self.b_fe.set_progress)
+        button = self.b_save if saving else self.b_fe
+        self._job.signals.progress.connect(button.set_progress)
         self._job.signals.done.connect(self._done)
-        for b in (self.b_fe, self.b_more):
+        for b in (self.b_fe, self.b_more, self.b_save):
             b.setEnabled(False)
-        self.b_fe.start()
+        button.start()
+        if not saving:
+            self._job.signals.progress.connect(self.load_progress)
+            self.loading.emit(True)
         self._pool.start(self._job)
 
     def _done(self, res):
         self._job = None
-        self.b_fe.finish()
-        for b in (self.b_fe, self.b_more):
+        (self.b_save if self._saving else self.b_fe).finish()
+        if not self._saving:
+            self.loading.emit(False)
+        for b in (self.b_fe, self.b_more, self.b_save):
             b.setEnabled(True)
         if isinstance(res, _Cancelled):
             return
         if isinstance(res, Exception):
-            QMessageBox.warning(self, "FE result", f"The file could not be read.\n\n{res}")
+            if self._saving:
+                QMessageBox.warning(self, "Save", f"Not saved: {res}")
+            else:
+                QMessageBox.warning(self.window(), "FE result", f"The file could not be read.\n\n{res}")
             return
         self._then(res)
 
@@ -468,18 +507,23 @@ class ModeShapesTab(QWidget):
         """Read an FE model in the background; geometry: a saved geometry to use with it."""
         if self._job is None:
             self._run(lambda progress: fe.read_med(path, progress), lambda m: self._loaded(m, geometry))
+        elif self._saving:
+            QMessageBox.information(self.window(), "FE result", "The shapes are still being saved. Please try again in a "
+                                                                "moment.")
 
     def _loaded(self, m: fe.FEModel, geometry: Optional[Dict]):
         inside = len(m.points) - int(m.on_surface.sum())
-        if m.solid and inside:
+        if m.solid:
             only = geometry.get("surface_only") if geometry else None
             if only is None:
                 box = QMessageBox(QMessageBox.Question, "Solid mesh",
-                                  f"{os.path.basename(m.path)} is a solid mesh with {len(m.points):,} nodes, "
-                                  f"{len(m.points) - inside:,} of them on the surface.\n\nImport only the surface?",
-                                  QMessageBox.NoButton, self)
-                box.setInformativeText("The surface is enough to see and expand the shapes. The whole mesh only adds the "
-                                       "inner nodes to the MAC and to saved files.")
+                                  f"{os.path.basename(m.path)} is a 3-D solid mesh with {len(m.points):,} nodes, "
+                                  + (f"{len(m.points) - inside:,} of them on the surface." if inside else
+                                     "all of them on the surface.") + "\n\nImport only the surface results?",
+                                  QMessageBox.NoButton, self.window())
+                box.setInformativeText("The surface is enough to see and expand the shapes, and faster. You can still save "
+                                       "expanded shapes on the full model later." +
+                                       (" The whole mesh adds the inner nodes to the MAC." if inside else ""))
                 yes = box.addButton("Surface only", QMessageBox.AcceptRole)
                 box.addButton("Whole mesh", QMessageBox.RejectRole)
                 box.setDefaultButton(yes)
@@ -488,7 +532,7 @@ class ModeShapesTab(QWidget):
             if only:
                 m = m.only_surface()
         if len(m.fields) > 1 and geometry is None:
-            name, ok = QInputDialog.getItem(self, "Mode shapes", "The file has several displacement fields. Use:",
+            name, ok = QInputDialog.getItem(self.window(), "Mode shapes", "The file has several displacement fields. Use:",
                                             m.fields, 0, False)
             if ok and name != m.fieldname:
                 self._run(lambda progress: fe.read_med_modes(m.path, m, name, progress),
@@ -513,8 +557,10 @@ class ModeShapesTab(QWidget):
         if moved > 1e-3 * m.size:
             self._geometry_note += f" Sensors were moved to the nearest FE node, by up to {moved:.3g}."
             self._show_notes()
+        self._forget()
         self._bounds()
         self._show(GEOMETRY)
+        self.model_changed.emit()
 
     def _modes_changed(self):
         m = self.model
@@ -548,9 +594,12 @@ class ModeShapesTab(QWidget):
         self._everything(fill=True)
         self._bounds()
         self._show(GEOMETRY)
+        self._forget()
+        self.model_changed.emit()
 
-    def _browse_modes(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Add FE modes", self._dir(), MED_FILTER)
+    def _browse_modes(self, parent: Optional[QWidget] = None):
+        parent = parent or self
+        p, _ = QFileDialog.getOpenFileName(parent, "Add FE modes", self._dir(), MED_FILTER)
         m = self.model
         if p and m is not None and self._job is None:
             def then(found):
@@ -558,12 +607,14 @@ class ModeShapesTab(QWidget):
                     QMessageBox.warning(self, "FE modes", "This file has no displacement field at the nodes.")
                 self._modes_changed()
                 self._everything(fill=True)
+                self.model_changed.emit()
             self._run(lambda progress: fe.read_med_modes(p, m, None, progress), then)
 
     def _shell_normals(self, as_mesh: bool):
         if self.model is not None:
             self.model.set_outward(not as_mesh)
             self._everything()
+            self.model_changed.emit()
 
     def _browse_saved(self):
         p, _ = QFileDialog.getOpenFileName(self, "Open saved modes", self._dir(), "Modal model (*.json)")
@@ -606,7 +657,7 @@ class ModeShapesTab(QWidget):
         return {"format": "pymodalshaker geometry", "version": 1, "fe_file": path,
                 "surface_only": bool(m is not None and m.kept is not None),
                 "sensors": [dict(vars(s)) for s in self.sensors], "lines": self.lines.text(),
-                "faces": self.faces.text(), "fe_modes": None if self._auto else [k + 1 for k in self.basis]}
+                "faces": self.faces.text(), "inputs": self.inputs.text(), "fe_modes": None if self._auto else [k + 1 for k in self.basis]}
 
     def _save_geometry(self):
         p, _ = QFileDialog.getSaveFileName(self, "Save geometry", os.path.join(self._dir(), "geometry.json"),
@@ -634,11 +685,14 @@ class ModeShapesTab(QWidget):
         self._everything(fill=True)
         self._bounds()
         self._show(GEOMETRY)
+        self._forget()
+        self.model_changed.emit()
 
     def _apply_geometry(self, g: Dict):
         self.sensors = [fe.Sensor(**s) for s in g["sensors"]]
         self.lines.setText(g.get("lines", ""))
         self.faces.setText(g.get("faces", ""))
+        self.inputs.setText(g.get("inputs", ""))
         n = len(self.model.freqs) if self.model is not None else 0
         if g.get("fe_modes") is not None and n:
             self._auto, self.basis = False, [k - 1 for k in g["fe_modes"] if 1 <= k <= n]
@@ -783,7 +837,7 @@ class ModeShapesTab(QWidget):
                 box.addItems(fe.FRAMES)
                 box.setItemText(len(fe.FRAMES) - 1, "Custom…")
                 box.setFocusPolicy(Qt.StrongFocus)
-                box.installEventFilter(self)
+                box.installEventFilter(t)
                 box.activated.connect(lambda i, b=box: self._frame_chosen(b, i))
                 t.setCellWidget(r, AXES, box)
             box.setCurrentIndex(fe.FRAMES.index(s.frame))
@@ -799,12 +853,7 @@ class ModeShapesTab(QWidget):
                 if r < len(self.sensors):
                     sel.select(t.model().index(r, 0), sel.SelectionFlag.Select | sel.SelectionFlag.Rows)
         t.blockSignals(False)
-
-    def eventFilter(self, obj, ev):
-        if ev.type() == QEvent.Wheel and isinstance(obj, QComboBox):    # scroll the table, not the choice
-            ev.ignore()
-            return True
-        return super().eventFilter(obj, ev)
+        t.refresh()
 
     def _frame_chosen(self, box: QComboBox, i: int):
         r = next(r for r in range(self.t_sens.rowCount()) if self.t_sens.cellWidget(r, AXES) is box)
@@ -852,7 +901,7 @@ class ModeShapesTab(QWidget):
             self._bounds()
 
     def _chosen(self) -> List[int]:
-        rows = sorted({i.row() for i in self.t_sens.selectedIndexes()})
+        rows = self.t_sens.chosen()
         return rows if len(rows) > 1 else list(range(len(self.sensors)))
 
     def _set_frames(self, name: str):
@@ -865,32 +914,112 @@ class ModeShapesTab(QWidget):
             self.sensors[r].flip = not self.sensors[r].flip
         self._everything()
 
-    def _number_ring(self, axis: int):
-        rows = [r for r in self._chosen() if self._placed(self.sensors[r])]
-        if len(rows) < 2:
+    # undo
+    def _record(self):
+        if self.view is None or not self.view.dragging:         # a drag is one step
+            key = [(s.node, s.fe, s.xyz, s.frame, s.flip, str(s.axes)) for s in self.sensors if self._placed(s)]
+            text = (self.lines.text(), self.faces.text(), self.inputs.text())
+            self.history.record((key, *text), ([replace(s) for s in self.sensors], *text))
+        self.t_sens.set_history(self.history)
+
+    def _undo(self, back: bool):
+        state = self.history.step(back)
+        if state is None:
             return
-        order = [rows[k] for k in fe.ring_order(self._pos[rows], axis)]
-        first = {i.row() for i in self.t_sens.selectedIndexes()}
-        if len(first) == 1 and (r := first.pop()) in order:
-            k = order.index(r)
-            order = order[k:] + order[:k]
-        self._renumber(order)
+        self.t_sens.a_click.setChecked(False)
+        self.t_sens.clearSelection()
+        self._trace = []
+        self.lines.setText(state[1])
+        self.faces.setText(state[2])
+        self.inputs.setText(state[3])
+        self._set_sensors([replace(s) for s in state[0]])
 
-    def _reverse(self):
-        rows = sorted((r for r in self._chosen() if self._placed(self.sensors[r])), key=lambda r: self.sensors[r].node)
-        self._renumber(rows[:1] + rows[:0:-1])
+    def _forget(self):
+        """Another model: nothing to go back to."""
+        self.history.clear()
+        self._record()
 
-    def _renumber(self, order: List[int]):
+    # selecting and moving in the 3-D view
+    def _grabbed(self, k: int):
+        if not self.t_sens.a_click.isChecked():
+            self.t_sens.grabbed(int(self._handles[k]))
+
+    def _tapped(self, k: int):
+        r = int(self._handles[k])
+        if self.t_sens.a_click.isChecked():
+            self.t_sens.tapped(r)
+        elif self.b_pick.isChecked():
+            self._remove_sensors([r])
+        elif self.b_input.isChecked():
+            self._ask_input(self.sensors[r])
+
+    def _moved(self, k: int):
+        rows, n = self.t_sens.chosen(), int(self.model.ids[self._pick_index[k]])
+        if len(rows) == 1 and not any(s.fe == n for s in self.sensors):
+            s = self.sensors[rows[0]]
+            s.fe, s.xyz = n, None
+            self._everything()
+
+    # order
+    def _order_mode(self, on: bool):
+        """Number the sensors by clicking on them."""
+        if on:
+            self.b_pick.setChecked(False)
+            self.b_input.setChecked(False)
+            self._draw_off()
+            self._show(GEOMETRY)
+            if self.view is not None:
+                self.view.setFocus()                    # for Esc and Backspace
+        self._draw()
+
+    def _relabel(self, new: Dict[int, Optional[int]]):
+        """Lines and faces after a change of the node numbers; None: the node is gone."""
+        self._trace = []
+        for edit in (self.lines, self.faces):
+            try:
+                chains = fe.parse_chains(edit.text())
+            except ValueError:
+                continue                                # shown below the tables
+            out = []
+            for c in chains:
+                closed = len(c) > 3 and c[0] == c[-1]
+                d = [n for n in (new.get(x, x) for x in (c[:-1] if closed else c)) if n is not None]
+                if closed and len(d) > 2:
+                    d.append(d[0])
+                if len(d) > 1:
+                    out.append(d)
+            if out != chains:
+                edit.setText(fe.format_chains(out))
+        try:
+            old = fe.parse_inputs(self.inputs.text())
+        except ValueError:
+            return
+        out = [(new.get(n, n), d) for n, d in old if new.get(n, n) is not None]
+        if out != old:
+            self.inputs.setText(fe.format_inputs(out))
+
+    def _close_gaps(self):
+        new = {s.node: k + 1 for k, s in enumerate(self.sensors)}
+        for s in self.sensors:
+            s.node = new[s.node]
+        self._relabel(new)
+        self._everything(fill=True)
+
+    def _renumber(self, order: List[int], rows: Sequence[int] = ()):
         """Give the numbers of these rows, ascending, in the new order."""
         for r, n in zip(order, sorted(self.sensors[r].node for r in order)):
             self.sensors[r].node = n
-        self.sensors.sort(key=lambda s: s.node)
-        self.t_sens.clearSelection()
         self._everything()
+        self.t_sens.select(rows)
 
-    def _remove_sensors(self):
-        rows = {i.row() for i in self.t_sens.selectedIndexes()}
+    def _remove_sensors(self, rows: Sequence[int]):
+        """The test nodes among them stay in the list, without a place."""
+        gone = {self.sensors[r].node: None for r in rows}
+        q = self._modes()
+        for p in q["points"] if q is not None else ():
+            gone.pop(int(p["node"]), None)
         self.t_sens.clearSelection()
+        self._relabel(gone)
         self._set_sensors([s for r, s in enumerate(self.sensors) if r not in rows])
 
     def _loop(self):
@@ -902,6 +1031,8 @@ class ModeShapesTab(QWidget):
     def _pick_mode(self, on: bool):
         if on:
             self._draw_off()
+            self.b_input.setChecked(False)
+            self.t_sens.a_click.setChecked(False)
             self._show(GEOMETRY)
         self._draw()
 
@@ -913,7 +1044,8 @@ class ModeShapesTab(QWidget):
         """Draw lines or faces by clicking on the test nodes."""
         self._trace = []
         if on:
-            for b in (self.b_pick, self.b_line, self.b_face):
+            self.t_sens.a_click.setChecked(False)
+            for b in (self.b_pick, self.b_input, self.b_line, self.b_face):
                 if b is not button:
                     b.setChecked(False)
             self._show(GEOMETRY)
@@ -965,6 +1097,9 @@ class ModeShapesTab(QWidget):
 
     def _end_trace(self):
         """Finish the line; if none is started, stop drawing."""
+        if self.t_sens.a_click.isChecked():
+            self.t_sens.a_click.setChecked(False)
+            return
         t, chains = self._trace, self._finished()
         if not t or chains is None:
             self._draw_off()
@@ -973,6 +1108,9 @@ class ModeShapesTab(QWidget):
             self._trace_changed(chains + ([t] if len(t) >= least else []), [])
 
     def _undo_trace(self):
+        if self.t_sens.a_click.isChecked():
+            self.t_sens.untap()
+            return
         chains = self._finished()
         if self._trace and chains is not None:
             self._trace_changed(chains, self._trace[:-1])
@@ -984,15 +1122,194 @@ class ModeShapesTab(QWidget):
             self._mesh_clicked(k)
 
     def _mesh_clicked(self, k: int):
-        if not self.b_pick.isChecked() or self.model is None:
+        if self.model is None:
             return
         n = int(self.model.ids[self._pick_index[k]])
-        s = next((s for s in self.sensors if s.fe == n), None)
-        if s is None:
+        if self.b_input.isChecked():                    # a new node; it gets its place with the direction
+            self._ask_input(next((s for s in self.sensors if s.fe == n), None)
+                            or fe.Sensor(max((q.node for q in self.sensors), default=0) + 1, n, frame=fe.NORMAL_X))
+            return
+        if not self.b_pick.isChecked():
+            return
+        if not any(s.fe == n for s in self.sensors):
             self._place([n])
-        else:
-            s.fe = None
-            self._everything(fill=True)
+
+    # ------------------------------------------------------------------ inputs
+    def _input_mode(self, on: bool):
+        if on:
+            self.b_pick.setChecked(False)
+            self._draw_off()
+            self.t_sens.a_click.setChecked(False)
+            self._show(GEOMETRY)
+        self._draw()
+
+    def _ask_input(self, s: fe.Sensor):
+        """Menu with the directions of the force at a test node."""
+        try:
+            now = fe.parse_inputs(self.inputs.text())
+        except ValueError:                              # shown below the tables; do not overwrite the text
+            return
+        m = QMenu(self)
+        m.setAttribute(Qt.WA_DeleteOnClose)
+        m.addSection(f"Force at node {s.node}, local axes")
+        for a in ("-X", "+X", "-Y", "+Y", "-Z", "+Z"):
+            x = m.addAction(a.replace("-", "−"), lambda a=a: self._set_input(s, a))
+            x.setCheckable(True)
+            x.setChecked((s.node, a) in now)
+        if any(n == s.node for n, _ in now):
+            m.addSeparator()
+            m.addAction("Remove input", lambda: self._set_input(s, None))
+        m.popup(QCursor.pos())
+
+    def _set_input(self, s: fe.Sensor, direction: Optional[str]):
+        now = [x for x in fe.parse_inputs(self.inputs.text()) if x[0] != s.node]
+        if direction is not None:
+            now.append((s.node, direction))
+            if s not in self.sensors:
+                self.sensors.append(s)
+        self.inputs.setText(fe.format_inputs(now))
+        self._everything()
+
+    def _references(self) -> List[tuple]:
+        """Inputs according to the labels of the measurement."""
+        q = self.saved if self.saved is not None else self.source.data
+        refs = (q.get("references", []) if isinstance(q, dict) else q.references) if q is not None else []
+        out = [(int(r["node"]), ("-" if r["direction"][0] == "-" else "+") + r["direction"][-1]) for r in refs
+               if str(r.get("direction", ""))[-1:] in tuple("XYZ")]
+        out = list(dict.fromkeys(out))
+        return out if len(out) <= 3 else []             # not the points of a roving hammer
+
+    def _find_inputs(self) -> str:
+        """self._inputs: [(row of the sensor, global unit vector)]. Returns what is wrong."""
+        self._inputs, lost, bare = [], [], []
+        refs = self._references()
+        self.inputs.setPlaceholderText(f"{fe.format_inputs(refs)} (measured)" if refs else "1-X, 5+Z")
+        try:
+            wanted = fe.parse_inputs(self.inputs.text())
+        except ValueError as e:
+            return f" {e}"
+        at = {s.node: k for k, s in enumerate(self.sensors) if self._placed(s)}
+        for n, d in wanted or refs:
+            k = at.get(n)
+            v = None if k is None else fe.input_axis(d, self._axes[k])
+            if v is not None:
+                self._inputs.append((k, v))
+            elif wanted:
+                (lost if k is None else bare).append(n)
+        return (f" Input at node {', '.join(map(str, lost))} without a place." if lost else "") + \
+            (f" Input at node {', '.join(map(str, bare))} without local axes." if bare else "")
+
+    # ------------------------------------------------------------------ node lists
+    def entries(self) -> List[nodelist.Entry]:
+        def place(k):
+            s = self.sensors[k]
+            return s.fe if self.model is not None else None, tuple(self._pos[k].tolist())
+        out = []
+        for k, s in enumerate(self.sensors):
+            if self._placed(s):
+                axes = s.frame + (", flipped" if s.flip else "") if s.frame != fe.CUSTOM else \
+                    "Custom: " + " ".join(f"{x:.9g}" for x in np.ravel(self._axes[k]))
+                out.append(nodelist.Entry(nodelist.SENSOR, s.node, *place(k), local_axes=axes))
+        for j, (k, v) in enumerate(self._inputs):
+            n = self._normals[self._rows[k]] if self.model is not None and self._rows[k] >= 0 else np.zeros(3)
+            name = next((("-" if s < 0 else "") + a for a, e in zip(("Normal", "X", "Y", "Z"), (n, *np.eye(3)))
+                         for s in (1, -1) if s * (e @ v) > 0.9999), "Custom")
+            out.append(nodelist.Entry(nodelist.INPUT, j + 1, *place(k), name, tuple((v + 0.0).tolist())))
+        return out
+
+    def _save_list(self):
+        base = os.path.splitext(self.model.path)[0] if self.model is not None else os.path.join(self._dir(), "test")
+        p, _ = QFileDialog.getSaveFileName(self, "Save node list", base + "_nodes.csv", "CSV (*.csv)")
+        if p:
+            self._try(lambda: nodelist.save(p if p.lower().endswith(".csv") else p + ".csv", self.entries()))
+
+    def _browse_list(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Load node list", self._dir(), "Node list (*.csv *.txt);;All files (*)")
+        if p:
+            self.load_list(p)
+
+    def load_list(self, path: str):
+        try:
+            found = nodelist.load(path)
+            if self.model is None and all(e.xyz is None for e in found):
+                raise ValueError("It has only FE node numbers. Open the FE result first.")
+            self.take_list(found)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Load node list", f"{os.path.basename(path)} could not be read.\n\n{e}")
+
+    def take_list(self, entries: Sequence[nodelist.Entry], clear: bool = False):
+        """Sensors and inputs of a file or of the placement tab, instead of the ones here (Undo brings them back).
+        A list without sensors only sets the inputs. clear: remove the lines."""
+        m, lost, moved = self.model, 0, 0.0
+        size = m.size if m is not None else 1.0
+        sensors, inputs, forces = [], [], []            # inputs: (sensor, entry)
+        fresh = any(e.kind == nodelist.SENSOR for e in entries)
+        if not fresh:
+            sensors = [replace(s) for s in self.sensors]
+        for e in sorted(entries, key=lambda e: e.kind == nodelist.INPUT):
+            node, xyz = None, e.xyz
+            if m is not None:
+                k, d = nodelist.locate(e, m)
+                if k < 0:
+                    lost += 1
+                    continue
+                node, xyz, moved = int(m.ids[k]), None, max(moved, d)
+            elif xyz is None:
+                lost += 1
+                continue
+            new = fe.Sensor(e.number, node, xyz, fe.NORMAL_X if m is not None and (
+                e.direction.endswith("Normal") or not (e.direction or e.local_axes)) else fe.GLOBAL)
+            frame, _, rest = e.local_axes.partition(":")
+            name, _, flip = frame.partition(",")
+            if name in fe.FRAMES[:-1]:
+                new.frame, new.flip = name, "flipped" in flip
+            elif name == "Custom":
+                try:
+                    a = np.array([float(x) for x in rest.split()]).reshape(3, 3)
+                    if np.allclose(a @ a.T, np.eye(3), atol=1e-3):
+                        new.frame, new.axes = fe.CUSTOM, a.tolist()
+                except ValueError:
+                    pass
+            if e.kind == nodelist.INPUT:
+                old = next((s for s in sensors if self._placed(s) and s.fe == node and (
+                    xyz is None or np.allclose(s.xyz, xyz, atol=1e-6 * (np.abs(xyz).max() or 1)))), None)
+                if old is None:
+                    new.node = max((s.node for s in sensors), default=0) + 1
+                    sensors.append(new)
+                inputs.append((old or new, e))
+            else:
+                if any(s.node == new.node for s in sensors):
+                    new.node = max(s.node for s in sensors) + 1
+                sensors.append(new)
+        if not sensors:
+            raise ValueError("None of these nodes is in this FE model.")
+        self.t_sens.clearSelection()
+        self.t_sens.a_click.setChecked(False)
+        self._trace = []
+        if clear:
+            self.lines.setText("")
+        normals = m.surface.normals(m.points) if m is not None else None
+        for s, e in inputs:
+            normal = normals[m.index(s.fe)] if m is not None else None
+            v = np.array(e.vector) if e.vector and any(e.vector) else None
+            if v is None and e.direction:
+                a = e.direction.lstrip("-")
+                v = normal if a == "Normal" else np.eye(3)["XYZ".index(a)] if a in tuple("XYZ") else None
+                v = -v if v is not None and e.direction[0] == "-" else v
+            if v is None or not np.linalg.norm(v) > 0:
+                forces.append((s.node, "-X"))
+            else:
+                forces.append((s.node, fe.name_input(v / np.linalg.norm(v), fe.sensor_axes(s, normal))))
+        if fresh or forces:
+            self.inputs.setText(fe.format_inputs(forces))
+        self._set_sensors(sensors)
+        if lost or moved > 1e-3 * size:
+            self._geometry_note += (f" {lost} node(s) of the list are not in this model." if lost else "") + (
+                f" Moved to the nearest FE node, by up to {moved:.3g}." if moved > 1e-3 * size else "")
+            self._show_notes()
+        if m is None:
+            self._bounds()
+        self._show(GEOMETRY)
 
     # ------------------------------------------------------------------ calculation
     def _everything(self, *_, fill: bool = False):
@@ -1004,7 +1321,8 @@ class ModeShapesTab(QWidget):
             self.sensors = [s for s in self.sensors if self._placed(s) or s.node in want]
             have = {s.node for s in self.sensors}
             self.sensors += [fe.Sensor(n, frame=self._new_frame()) for n in want if n not in have]
-            self.sensors.sort(key=lambda s: s.node)
+        self.sensors.sort(key=lambda s: s.node)
+        self._record()
         m, note = self.model, ""
         self._pos = np.full((len(self.sensors), 3), np.nan)
         rows = {}                                       # sensor -> node of the mesh
@@ -1047,11 +1365,12 @@ class ModeShapesTab(QWidget):
         if lost:
             note += (f" No surface normal at node{'s' if len(lost) > 1 else ''} {', '.join(map(str, lost[:8]))}: "
                      + ("choose global or custom axes." if m is not None else "type faces, or choose global or custom axes."))
+        self._rows = np.array([rows.get(k, -1) for k in range(len(self.sensors))], int)
+        note += self._find_inputs()
         self._geometry_note = note
         self.test = None
         if q is not None and len(q["f"]):
             self.test = fe.test_dofs(q["points"], q["shapes"], q["f"], q["zeta"], self.sensors, self._axes)
-        self._rows = np.array([rows.get(k, -1) for k in range(len(self.sensors))], int)
         self._fill_sensors()
         self._expand()
 
@@ -1115,8 +1434,9 @@ class ModeShapesTab(QWidget):
                         it.setCheckState(Qt.Checked if r in tick else Qt.Unchecked)
                     table.setItem(r, c, it)
             if count:
-                table.setCurrentCell(row, 1)
-                table.selectRow(row)
+                with keep_scroll(table):
+                    table.setCurrentCell(row, 1)
+                    table.selectRow(row)
             table.blockSignals(False)
 
         def test_row(r):
@@ -1145,6 +1465,10 @@ class ModeShapesTab(QWidget):
         for b, least in ((self.b_line, 2), (self.b_face, 3)):
             b.setEnabled(self.view is not None and placed >= least)
         self.b_pick.setEnabled(m is not None)
+        self.b_input.setEnabled(self.view is not None and (m is not None or placed > 0))
+        if not self.b_input.isEnabled():
+            self.b_input.setChecked(False)
+        self.a_list.setEnabled(placed > 0)
         if m is None:
             self.b_pick.setChecked(False)
         for a in (self.a_modes, self.a_close):
@@ -1289,6 +1613,7 @@ class ModeShapesTab(QWidget):
         r, j = max(0, self.t_test.currentRow()), max(0, self.t_fe.currentRow())
         size = self._size()
         v.clear()
+        v.handles, v.pick_points = np.zeros((0, 3)), np.zeros((0, 3))
         at = np.flatnonzero(~np.isnan(self._pos).any(axis=1))
         pos = self._pos[at]
         points = m.points if m is not None else np.nan_to_num(self._pos)
@@ -1347,8 +1672,9 @@ class ModeShapesTab(QWidget):
                         pull=2e-4 if m is None else 0.012)      # straight lines cut through a curved surface
         if len(at) and k != FEM and k != EXPANDED:
             d = None if sens is None else sens[at]
-            rows = {i.row() for i in self.t_sens.selectedIndexes()} if k == GEOMETRY else ()
-            col = np.array([QColor(C.red if i in rows else C.orange).getRgbF() for i in at])
+            rows = self.t_sens.chosen() if k == GEOMETRY else ()
+            done = self.t_sens.numbered() if k == GEOMETRY else ()
+            col = np.array([QColor(C.ok if i in done else C.red if i in rows else C.orange).getRgbF() for i in at])
             v.set_layer("sensors", POINTS, pos, col, d, size=10, pull=6e-4)
             if d is not None:                           # measured displacement as a line from the rest position
                 stick, move = np.repeat(pos, 2, axis=0), np.repeat(d, 2, axis=0)
@@ -1358,22 +1684,44 @@ class ModeShapesTab(QWidget):
                 v.set_layer("fit", POINTS, pos, C.blue, fit[at], size=7, pull=8e-4)
             v.labels = [(self._pos[i], None if sens is None else sens[i], str(self.sensors[i].node), "red")
                         for i in at] if len(at) <= 300 else []
+        if self._inputs:
+            rows = np.array([r for r, _ in self._inputs])
+            seg = []
+            for r, d in self._inputs:
+                normal = self._normals[self._rows[r]] if m is not None and self._rows[r] >= 0 else None
+                seg.append(arrow(self._pos[r], d, normal, 0.16 * size))
+            d = sens[rows] if sens is not None else np.where((self._rows[rows] >= 0)[:, None], mesh[self._rows[rows]], 0) \
+                if mesh is not None else None
+            v.set_layer("forces", LINES, np.concatenate(seg), C.blue, None if d is None else np.repeat(d, 10, axis=0),
+                        size=4.0, pull=1.2e-3)
+            v.labels = list(v.labels) + [(arrow_label(self._pos[rows[j]], g), None if d is None else d[j], f"F{j + 1}" if len(seg) > 1 else "F", "blue")
+                                         for j, g in enumerate(seg)]
         if k == GEOMETRY:
             has = [i for i in at if self._axes[i] is not None]
             for a, name in enumerate(("red", "ok", "blue")):
                 if has:
                     p = np.array([[self._pos[i], self._pos[i] + 0.07 * size * self._axes[i][a]] for i in has])
                     v.set_layer(f"axis{a}", LINES, p.reshape(-1, 3), getattr(C, name), size=2.0, pull=5e-4)
-        if k == GEOMETRY and self.b_pick.isChecked() and m is not None:
+        ordering = k == GEOMETRY and self.t_sens.a_click.isChecked()
+        if k == GEOMETRY and not drawing:
+            self._handles, v.handles = at, pos
+        if k == GEOMETRY and not drawing and not ordering and m is not None:       # sensors can be dragged on the mesh
             self._pick_index = np.flatnonzero(m.on_surface)
             new = np.full(len(points), -1)
             new[self._pick_index] = np.arange(len(self._pick_index))
             v.pick_points, v.pick_tris = points[self._pick_index], new[surf.tris]
+            v.reach = 40.0
+            v.setCursor(Qt.CrossCursor if self.b_pick.isChecked() or self.b_input.isChecked() else Qt.OpenHandCursor)
+        if ordering:
+            v.text = ("Click the sensor for the next number · Backspace: undo · "
+                      "Esc or right-click: finish")
+            v.setCursor(Qt.CrossCursor)
+        elif k == GEOMETRY and self.b_pick.isChecked() and m is not None:
             free = min((s.node for s in self.sensors if not self._placed(s)),
                        default=max((s.node for s in self.sensors), default=0) + 1)
             v.text = f"Click on the mesh to place node {free}"
-            v.setCursor(Qt.CrossCursor)
-            v.reach = 40.0
+        elif k == GEOMETRY and self.b_input.isChecked():
+            v.text = "Click where the shaker or hammer acts, then choose the direction"
         elif drawing:
             self._pick_index, v.reach = at, 25.0
             v.pick_points, v.pick_tris = pos, np.zeros((0, 3), int)      # the mesh is transparent meanwhile
@@ -1389,16 +1737,35 @@ class ModeShapesTab(QWidget):
                 v.text = f"From node {self._trace[-1]}: click the next one · " + (
                     "click the first corner again to close" if face else "Esc or right-click ends the line") + \
                     " · Backspace takes back"
-        else:
-            v.pick_points = np.zeros((0, 3))
+        elif k != GEOMETRY or m is None:
             v.setCursor(Qt.OpenHandCursor)
-        v.drawing = drawing
+        v.drawing = drawing or ordering
         v.rubber = t[-1] if drawing and t else None
         v.setMouseTracking(v.rubber is not None)
         v.update()
 
     # ------------------------------------------------------------------ saving
+    def _ask_full(self) -> Optional[bool]:
+        """Expanded shapes of a solid: on the full model (True) or on the surface? None: cancelled."""
+        m = self.model
+        if not m.solid:
+            return m.kept is None
+        box = QMessageBox(QMessageBox.Question, "Save expanded shapes", "Save the expanded shapes on the full model?",
+                          QMessageBox.Cancel, self.window())
+        box.setInformativeText(
+            f"Full model: all {m.n_file:,} nodes; .vtu files also get the volume elements"
+            + (". The FE file is read again for this." if m.kept is not None else ".")
+            + f"\nSurface only: {int(m.on_surface.sum()):,} nodes, a smaller file.")
+        full = box.addButton("Full model", QMessageBox.YesRole)
+        skin = box.addButton("Surface only", QMessageBox.NoRole)
+        box.setDefaultButton(full if m.kept is None else skin)
+        box.exec()
+        return {full: True, skin: False}.get(box.clickedButton())
+
     def _save_shapes(self, what: str):
+        full = self._ask_full() if what == "expanded" else False
+        if full is None or self._job is not None:
+            return
         base = os.path.splitext(self._dir() and self.model.path if self.model else "")[0]
         p, kind = QFileDialog.getSaveFileName(self, f"Save {what} shapes", f"{base}_{what}.vtu" if base else
                                               os.path.join(self._dir(), f"{what}_shapes.vtu"),
@@ -1406,13 +1773,17 @@ class ModeShapesTab(QWidget):
         if p:
             if not p.lower().endswith((".vtu", ".uff", ".unv")):
                 p += ".uff" if "uff" in kind else ".vtu"
-            self._try(lambda: self.save_shapes(p, what))
+            if what == "expanded":
+                m, e, t = self.model, self.exp, self.test
+                self._run(lambda progress: fe.save_expanded(p, m, e, t.f, t.zeta, full, progress), lambda _: None, True)
+            else:
+                self._try(lambda: self.save_shapes(p, what))
 
-    def save_shapes(self, path: str, what: str = "expanded"):
+    def save_shapes(self, path: str, what: str = "expanded", full: Optional[bool] = None):
+        """full: expanded shapes on the whole mesh; None: as it was imported."""
         t, m = self.test, self.model
         if what == "expanded":
-            phi = np.array([self.exp.shape(m.phi, k) for k in range(len(t.f))])
-            fe.save_shapes(path, m.points, m.ids, m.surface.tris, m.lines, phi, t.f, t.zeta, os.path.basename(m.path))
+            fe.save_expanded(path, m, self.exp, t.f, t.zeta, m.kept is None if full is None else full)
             return
         at = np.flatnonzero(~np.isnan(self._pos).any(axis=1))
         new = np.full(len(self.sensors), -1)
