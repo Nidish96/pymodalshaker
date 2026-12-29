@@ -155,6 +155,13 @@ class View3D(QWidget):
             self.set_layer(name, 0)
         self.labels = []
 
+    def camera(self) -> dict:
+        return {"rot": self.rot.tolist(), "zoom": float(self.zoom), "shift": np.asarray(self.shift).tolist()}
+
+    def set_camera(self, c: dict):
+        self.rot, self.zoom, self.shift = np.array(c["rot"], float), float(c["zoom"]), np.array(c["shift"], float)
+        self.update()
+
     def set_bounds(self, points: np.ndarray):
         if len(points):
             lo, hi = points.min(axis=0), points.max(axis=0)

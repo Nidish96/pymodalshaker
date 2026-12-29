@@ -133,6 +133,11 @@ resonance moves with the drive level like a nonlinear structure.
 ** Setups and the version number
 - /File → Save setup/ and /Save setup as…/ store every setting (all tabs) as JSON;
   /File → Open setup…/ loads one. The last setup used is restored automatically at start-up.
+- /File → Save workspace/ (Ctrl+Shift+W) stores the state of *all* tabs in one =.pmsw= file: setup, FRFs of the
+  last measurement, open run, picked modes, sensors, geometry, sensor placement and the view.
+  /Open workspace…/ (Ctrl+Shift+O) or /Reopen last workspace/ continues there. Measured data and FE models are
+  not copied: keep them in one folder with the workspace, then the folder can be moved as a whole. The tool
+  asks for files that it cannot find. Live time blocks and undo steps are not stored.
 - The *window title* shows the version, e.g. =pymodalshaker 0.1.0b1=. The same version is
   written into every run's =setup.json= and TDMS files, and into the log at every start.
 
@@ -821,6 +826,8 @@ FRFs/ keep the measured direction and the measured data.
 7. *Save modes…* writes the result. *Open modes…* (or dropping the =.json= on the tab) brings it back later with its
    FRFs, labels, band and settings, so you can pick, remove and refine further. If the FRFs were moved, the program
    asks for them.
+
+The button *Tips/Tricks* opens a small window with good practice for modal fitting. It can stay open while you work.
 
 Picked modes are kept when the band moves, so a wide range can be fitted band by band. Modes inside the
 current band are fitted over it, the others over the band they were picked in; overlapping bands are

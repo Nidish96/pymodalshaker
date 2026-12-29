@@ -20,6 +20,7 @@ from ..frf import harmonic_frf
 from ..results import amplitude_spectra, detect_suite, find_runs, frf_table, scan_run
 from .plots import export_dialog
 from .colors import C
+from .widget_state import restore, values
 
 
 
@@ -106,6 +107,23 @@ class CompareTab(QWidget):
         split.setSizes([260, 1000])
         lay = QVBoxLayout(self)
         lay.addWidget(split)
+
+    # ------------------------------------------------------------------ workspace
+    def state(self) -> dict:
+        items = [self.list.item(i) for i in range(self.list.count())]
+        return {"runs": [[os.path.abspath(x.data(Qt.UserRole)), x.checkState() == Qt.Checked] for x in items],
+                **values({"quantity": self.qty, "estimator": self.est, "tdms": self.tdms, "channel": self.item})}
+
+    def set_state(self, d: dict):
+        self.list.blockSignals(True)
+        self.list.clear()
+        for path, on in d["runs"]:
+            if os.path.isdir(path):
+                self._add_item(path, on)
+        self.list.blockSignals(False)
+        restore({"quantity": self.qty, "estimator": self.est, "tdms": self.tdms}, d, quiet=True)
+        self._refresh_items()
+        restore({"channel": self.item}, d)
 
     # ------------------------------------------------------------------ runs
     def set_runs(self, folders: List[str]):
