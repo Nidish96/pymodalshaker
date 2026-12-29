@@ -126,8 +126,8 @@ class PlacementTab(QWidget):
 
         self.count = QSpinBox()
         self.count.setRange(1, 999)
-        self.count.setToolTip("All sensors, the kept ones included. At least as many measured directions as modes;\n"
-                              "about 1.5 times as many is a good start. The curve on the right shows what more would give.")
+        self.count.setToolTip("All sensors, the kept ones included. Fewer measured directions than modes cannot tell all\n"
+                              "modes apart; about 1.5 times as many is a good start. The curve on the right shows what more would give.")
         self.count.valueChanged.connect(self._draw_curve)
         self.direction = QComboBox()
         self.direction.addItems(["Along the surface normal", "Global X", "Global Y", "Global Z", placement.BEST,

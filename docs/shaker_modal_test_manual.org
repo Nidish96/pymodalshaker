@@ -939,8 +939,8 @@ opened in one tab is there in the other. Closing tab 0 keeps the sensors until t
 
 ** Settings
 - /Modes to measure/: tick them, or type for example =7-10, 14=. Default: the first ten elastic modes.
-- /Sensors/: the total number. There must be at least as many measured directions as modes; 1.5 times as many is a
-  good start.
+- /Sensors/: the total number. To tell all modes apart it takes at least as many measured directions as
+  modes; with fewer the program warns and gives the best places for what is there. 1.5 times as many is a good start.
 - /Measure/: the direction of the sensors. /Best of X, Y, Z/ chooses one global axis for every place.
 - /Place on/: the whole surface, or a node or element group of the FE model.
 - /Distance/: the smallest distance between two sensors, in percent of the model size.

@@ -155,7 +155,7 @@ def _spaced(points: np.ndarray, score: np.ndarray, distance: float, fixed: np.nd
 
 def _loss(B: np.ndarray, Q: np.ndarray) -> np.ndarray:
     """1 - det(I - b Q⁻¹ bᵀ) for the candidates B (n, r, m): the part of det Q that each one carries."""
-    g = B @ np.linalg.pinv(Q, hermitian=True) @ B.transpose(0, 2, 1)
+    g = B @ np.linalg.pinv(Q, rcond=1e-10, hermitian=True) @ B.transpose(0, 2, 1)
     return g[:, 0, 0] if B.shape[1] == 1 else 1 - np.linalg.det(np.eye(B.shape[1]) - g)
 
 
@@ -249,8 +249,10 @@ def estimate(points: np.ndarray, normals: np.ndarray, phi: np.ndarray, freqs: np
     r = 3 if direction == TRIAX else 1
     fixed = np.concatenate(rows(phi, keep, normals)) if keep else np.zeros((0, m))
     least = len(keep) + int(np.ceil(max(0, m - len(fixed)) / r))
+    count, notes = max(count, len(keep)), []
     if count < least:
-        raise ValueError(f"{m} modes need at least {least} sensors here: as many measured directions as modes.")
+        notes.append(f"{count} sensor{'s' if count > 1 else ''} cannot tell {m} modes apart, that takes at least {least}. "
+                     "These are the best places for what is there.")
     X = phi[:, candidates].transpose(1, 2, 0)                  # (n, 3, m)
     names = [direction] * len(candidates)
     if direction == NORMAL:
@@ -264,8 +266,8 @@ def estimate(points: np.ndarray, normals: np.ndarray, phi: np.ndarray, freqs: np
     F = fixed.T @ fixed
     s = np.linalg.eigvalsh(np.einsum("nri,nrj->ij", X, X) / max(len(X), 1) + F)
     if s[0] < 1e-9 * s[-1]:
-        raise ValueError("The chosen modes cannot be told apart in these directions, wherever the sensors are. Choose "
-                         "triaxial sensors, another direction or other modes.")
+        notes.append("The chosen modes cannot be told apart with these places and directions, whatever the number of "
+                     "sensors. Triaxial sensors, another direction or more places may help.")
     w = np.ones(len(X))
     if method == "dpr":
         w = np.sum(np.sum(X ** 2, axis=1) / np.maximum(freqs, 1e-3 * (np.max(freqs) or 1)), axis=1)
@@ -276,24 +278,30 @@ def estimate(points: np.ndarray, normals: np.ndarray, phi: np.ndarray, freqs: np
         distance = max(distance, 1e-9 * (np.linalg.norm(np.ptp(points, axis=0)) or 1))
     sel = _spaced(P, score, distance, points[[k.node for k in keep]] if keep else np.zeros((0, 3)))
     tell(0.1)
-    B, w, note = X[sel], w[sel], ""
+    B, w = X[sel], w[sel]
     want = count - len(keep)
     more = min(len(B), max(want, int(np.ceil(max(3 * count, 24))) - len(keep)))           # for the curve
     if len(B) < want:
-        note = f"Only {len(B) + len(keep)} sensors fit with this distance."
+        notes.append(f"Only {len(B) + len(keep)} sensors fit with this distance.")
     step = lambda x: tell(0.1 + 0.8 * min(max(x, 0.0), 1.0))
     if method == "qr":
         order = _pivots(B, fixed, more, step)
     elif method == "minmac":
         order = _minmac(B, fixed, more, step)
     else:
-        order = _backward(B, F, w, max(1, least - len(keep)), max(4 * more, 300), step)[:more]
+        stop = max(1, least - len(keep))
+        order = _backward(B, F, w, stop, max(4 * more, 300), step)
+        if want < stop:                                        # fewer sensors than modes: the largest independent ones first
+            head = order[:stop]
+            first = _pivots(B[head], fixed, len(head), lambda x: None)
+            order = [head[k] for k in first] + [k for j, k in enumerate(head) if j not in first] + order[stop:]
+        order = order[:more]
     spots = keep + [Spot(int(candidates[sel[k]]), names[sel[k]]) for k in order]
     parts = rows(phi, spots, normals)
-    counts = np.arange(max(least, 1), len(spots) + 1)
+    counts = np.arange(max(1, min(least, count, len(spots))), len(spots) + 1)
     q = [quality(parts[:n]) for n in counts]
     tell(1.0)
-    return Plan(spots[:count], counts, np.array([x.worst for x in q]), np.array([x.cond for x in q]), note)
+    return Plan(spots[:count], counts, np.array([x.worst for x in q]), np.array([x.cond for x in q]), " ".join(notes))
 
 
 # ============================================================================= inputs
