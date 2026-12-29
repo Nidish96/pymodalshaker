@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QCursor, QFont, QImage, QMatrix4x4, QOffscreenSurface, QOpenGLContext, QPainter, QPen)
 from PySide6.QtOpenGL import (QOpenGLBuffer, QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat, QOpenGLShader,
                                QOpenGLShaderProgram, QOpenGLVertexArrayObject)
@@ -74,7 +74,10 @@ def available() -> bool:
 class View3D(QWidget):
     clicked = Signal(int)                       # index of the pick point next to the cursor
     grabbed = Signal(int)                       # a handle was pressed; dragging it then moves it
+    tapped = Signal(int)                        # a handle was clicked, not dragged
+    menu = Signal(int, QPoint)                  # right click on a handle; global position
     moved = Signal(int)                         # pick point that the grabbed handle was dragged to
+    deleted = Signal()                          # Delete key
     dropped = Signal()                          # the grabbed handle was let go
     finished = Signal()                         # right click or Esc while a line is drawn
     undone = Signal()                           # Backspace while a line is drawn
@@ -89,7 +92,7 @@ class View3D(QWidget):
         self.drawing = False                                            # a line is being drawn, see `rubber`
         self.rubber: Optional[np.ndarray] = None                        # drawn from here to the cursor
         self.handles = np.zeros((0, 3))                                 # points that can be dragged over the pick points
-        self._held = False
+        self._held, self._handle = False, -1
         self.reach = 40.0                                               # px: how close a click has to be
         self.setFocusPolicy(Qt.ClickFocus)
         self.setCursor(Qt.OpenHandCursor)
@@ -377,13 +380,11 @@ class View3D(QWidget):
     def mousePressEvent(self, ev):
         self._press = self._last = ev.position()
         self._dragged = self._held = False
-        if len(self.handles) and ev.button() == Qt.LeftButton:
-            s = self.project(self.handles)
-            d = np.hypot(s[:, 0] - ev.position().x(), s[:, 1] - ev.position().y())
-            near = np.flatnonzero(d < 11)
-            if len(near):                                               # of several, the one in front
+        if ev.button() == Qt.LeftButton:
+            self._handle = self._handle_at(ev.position())
+            if self._handle >= 0:
                 self._held = True
-                self.grabbed.emit(int(near[np.argmin(s[near, 2])]))
+                self.grabbed.emit(self._handle)
 
     def mouseMoveEvent(self, ev):
         if self._press is None:
@@ -394,6 +395,8 @@ class View3D(QWidget):
         if not self._dragged and (ev.position() - self._press).manhattanLength() < 5:
             return
         self._dragged, self._last = True, ev.position()
+        if self._held and not len(self.pick_points):                    # nothing to move it on: rotate
+            self._held = False
         if self._held:
             k = self.pick(ev.position())
             if k >= 0:
@@ -415,19 +418,37 @@ class View3D(QWidget):
             self._held = False
             if self._dragged:
                 self.dropped.emit()
+            else:
+                self.tapped.emit(self._handle)
         elif self._press is not None and not self._dragged and ev.button() == Qt.LeftButton:
             k = self.pick(ev.position())
             if k >= 0:
                 self.clicked.emit(k)
         elif self.drawing and not self._dragged and ev.button() == Qt.RightButton:
             self.finished.emit()
+        elif not self._dragged and ev.button() == Qt.RightButton and (k := self._handle_at(ev.position())) >= 0:
+            self.menu.emit(k, ev.globalPosition().toPoint())
         self._press = None
+
+    @property
+    def dragging(self) -> bool:
+        """A handle is being dragged."""
+        return self._held and self._dragged
+
+    def _handle_at(self, at: QPointF) -> int:
+        if not len(self.handles):
+            return -1
+        s = self.project(self.handles)
+        near = np.flatnonzero(np.hypot(s[:, 0] - at.x(), s[:, 1] - at.y()) < 11)
+        return int(near[np.argmin(s[near, 2])]) if len(near) else -1    # of several, the one in front
 
     def keyPressEvent(self, ev):
         if self.drawing and ev.key() == Qt.Key_Escape:
             self.finished.emit()
         elif self.drawing and ev.key() == Qt.Key_Backspace:
             self.undone.emit()
+        elif ev.key() == Qt.Key_Delete:
+            self.deleted.emit()
         else:
             super().keyPressEvent(ev)
 

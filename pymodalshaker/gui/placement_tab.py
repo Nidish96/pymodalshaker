@@ -9,14 +9,15 @@ them, and move, add or delete them. The FE model is the one of the Mode Shapes t
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from typing import List, Optional
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
-                               QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
+                               QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
                                QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import fe, placement
@@ -24,9 +25,18 @@ from ..placement import NORMAL, TRIAX, Spot
 from . import view3d
 from .colors import C
 from .modal_fit import _Cancelled, _FillButton, _Job
+from .sensor_table import History, SensorTable
 from .view3d import LINES, POINTS, TRIANGLES, View3D
 
 NUM, NODE, DIR, KEEP, SHARE = range(5)                          # columns of the sensor table
+
+HELP = """<p><b>Colour grid (AutoMAC)</b><br>Can your sensors tell two modes apart? Each cell compares two modes using only what
+the sensors see: <b>1</b> (yellow) = they look the same, <b>0</b> (dark) = clearly different. The diagonal is each mode with
+itself, always 1. <b>You want everything else dark.</b></p>
+<p><b>Max. AutoMAC curve</b><br>The worst cell off the diagonal, for different numbers of sensors. Lower is better; where it
+gets flat, more sensors hardly help. Red diamond: your sensors now. Dashed line: the number set on the left.</p>
+<p><b>Colours on the model (benefit map)</b><br>Where one more sensor would help: yellow = most, dark = little. In the
+<i>FE mode</i> display they show how much the mode moves instead.</p>"""
 
 
 class PlacementTab(QWidget):
@@ -49,6 +59,7 @@ class PlacementTab(QWidget):
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
         self.view: Optional[View3D] = None
+        self.history = History()
 
         split = QSplitter(Qt.Horizontal)
         split.addWidget(self._build_left())
@@ -133,8 +144,9 @@ class PlacementTab(QWidget):
         self.b_run.setToolTip("Sensors with a tick at 'Keep' stay; the others are placed anew. Click again to stop.")
         self.b_run.clicked.connect(self._estimate)
 
-        self.t_spots = t = self._table(["No.", "FE node", "Measures", "Keep", "Weight"])
-        for c, tip in ((NODE, "Type another node number, or drag the sensor on the model"),
+        self.t_spots = t = SensorTable(["No.", "FE node", "Measures", "Keep", "Weight"], self._places)
+        for c, tip in ((NUM, "Drag a row to give the sensor another number"),
+                       (NODE, "Type another node number, or drag the sensor on the model"),
                        (KEEP, "The estimation does not change this sensor. Ticked when you add or move it yourself."),
                        (SHARE, "How much depends on this sensor: 1 = the modes cannot be told apart without it, "
                                "near 0 = it adds little")):
@@ -142,14 +154,15 @@ class PlacementTab(QWidget):
         t.horizontalHeader().setSectionResizeMode(DIR, QHeaderView.Stretch)
         t.itemChanged.connect(self._spot_edited)
         t.itemSelectionChanged.connect(self._draw)
-        QShortcut(QKeySequence.Delete, t, self._delete, context=Qt.WidgetShortcut)
+        t.remove.connect(self._delete)
+        t.reordered.connect(self._reorder)
+        t.undo.connect(self._undo)
+        t.ordering.connect(self._order_mode)
+        t.install(self)
         self.b_add = QPushButton("Add by click")
         self.b_add.setCheckable(True)
         self.b_add.setToolTip("Click on the model to add sensors")
         self.b_add.toggled.connect(self._add_mode)
-        self.b_del = QPushButton("Delete")
-        self.b_del.setToolTip("Delete the selected sensors (Delete)")
-        self.b_del.clicked.connect(self._delete)
         self.b_not = QPushButton("Not here")
         self.b_not.setToolTip("Nothing can be mounted there: delete the selected sensors and keep the estimation away from\n"
                               "these places (within the smallest distance)")
@@ -189,10 +202,10 @@ class PlacementTab(QWidget):
         v.addLayout(form)
         v.addWidget(self.b_run)
         v.addWidget(self.note)
-        v.addWidget(QLabel("<b>4 · Check and adjust</b> · drag sensors on the model"))
+        v.addLayout(self.t_spots.heading("<b>4 · Adjust</b>"))
         v.addWidget(self.t_spots, 1)
         v.addWidget(self.b_allow)
-        v.addLayout(self._row(self.b_add, self.b_del, self.b_not))
+        v.addLayout(self._row(self.b_add, self.b_not))
         v.addLayout(self._row(self.b_use, self.b_csv))
         self._steps = (elastic, self.e_modes, self.t_modes, self.count, self.direction, self.where, self.distance,
                        self.method, self.b_run, self.b_add)
@@ -244,6 +257,9 @@ class PlacementTab(QWidget):
         for x in (self.amp_label, self.amp):
             x.hide()
         h.addStretch(1)
+        b_help = QPushButton("What am I looking at?")
+        b_help.clicked.connect(lambda: self._explain(b_help))
+        h.addWidget(b_help)
         h.addWidget(b_view)
 
         def plot(left, bottom):
@@ -295,6 +311,21 @@ class PlacementTab(QWidget):
         v.addWidget(split, 1)
         return w
 
+    def _explain(self, button: QPushButton):
+        """Short help on the plots, closed by the next click."""
+        box = QFrame(self, Qt.Popup)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.setFrameShape(QFrame.StyledPanel)
+        text = QLabel(HELP, wordWrap=True)
+        text.setFixedWidth(390)
+        v = QVBoxLayout(box)
+        v.setContentsMargins(14, 10, 14, 10)
+        v.addWidget(text)
+        box.adjustSize()
+        y = button.mapToGlobal(button.rect().bottomLeft()).y() + 4      # beside the plots, not on them
+        box.move(self.side.mapToGlobal(self.side.rect().topLeft()).x() - box.width() - 8, y)
+        box.show()
+
     # ------------------------------------------------------------------ events
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -305,6 +336,10 @@ class PlacementTab(QWidget):
                                    "places where few sensors tell the modes apart.")
                 self.view.clicked.connect(self._clicked)
                 self.view.grabbed.connect(self._grabbed)
+                self.view.tapped.connect(self._tapped)
+                self.view.finished.connect(lambda: self.t_spots.a_click.setChecked(False))
+                self.view.undone.connect(self.t_spots.untap)
+                self.t_spots.install_view(self.view)
                 self.view.moved.connect(self._moved)
                 self.view.dropped.connect(lambda: self._changed())
                 self.view_lay.addWidget(self.view)
@@ -390,6 +425,9 @@ class PlacementTab(QWidget):
             self._set_target(range(r, min(len(m.freqs), r + 10)) if ready else [])
         else:
             self._set_target(self.target)
+        if new:                                         # nothing to go back to
+            self.history.clear()
+            self._record()
 
     # ------------------------------------------------------------------ target modes
     def _set_target(self, modes):
@@ -499,6 +537,7 @@ class PlacementTab(QWidget):
             return
         self.plan, self.spots = res, list(res.spots)
         self.t_spots.clearSelection()
+        self.t_spots.a_click.setChecked(False)
         self.b_add.setChecked(False)
         self.display.button(0).setChecked(True)
         self._play()
@@ -516,12 +555,49 @@ class PlacementTab(QWidget):
         if self._phi is not None and self.spots:
             self.quality = placement.quality(placement.rows(self._phi, self.spots, self._normals))
         self._message(note)
+        self._record()
         self._fill_spots()
         self._show_quality()
         self._draw()
 
+    def _record(self):
+        if self.view is None or not self.view.dragging:         # a drag is one step
+            self.history.record(([(s.node, s.direction, s.keep) for s in self.spots], self.excluded.tobytes()),
+                                ([replace(s) for s in self.spots], self.excluded.copy()))
+        self.t_spots.set_history(self.history)
+
+    def _undo(self, back: bool):
+        state = self.history.step(back)
+        if state is not None:
+            self.t_spots.a_click.setChecked(False)
+            self.t_spots.clearSelection()
+            self.spots, self.excluded = [replace(s) for s in state[0]], state[1].copy()
+            self._changed()
+
+    def _places(self) -> np.ndarray:
+        return self.model.points[[s.node for s in self.spots]] if self.spots else np.zeros((0, 3))
+
+    def _reorder(self, order: List[int], rows: List[int]):
+        self.spots = [self.spots[r] for r in order]
+        self._changed()
+        self.t_spots.select(rows)
+
+    def _order_mode(self, on: bool):
+        """Number the sensors by clicking on them."""
+        if on:
+            self.b_add.setChecked(False)
+            self.display.button(0).setChecked(True)
+            self._play()
+            if self.view is not None:
+                self.view.setFocus()                    # for Esc and Backspace
+        self._draw()
+
+    def _tapped(self, r: int):
+        if self.t_spots.a_click.isChecked():
+            self.t_spots.tapped(r)
+
     def _fill_spots(self):
-        t, chosen = self.t_spots, self._chosen()
+        t, chosen = self.t_spots, self.t_spots.chosen()
         t.blockSignals(True)
         t.setRowCount(len(self.spots))
         for r, s in enumerate(self.spots):
@@ -540,32 +616,18 @@ class PlacementTab(QWidget):
                 box = QComboBox()
                 box.addItems(placement.DIRECTIONS)
                 box.setFocusPolicy(Qt.StrongFocus)
-                box.installEventFilter(self)
+                box.installEventFilter(t)
                 box.activated.connect(lambda _, b=box: self._direction_chosen(b))
                 t.setCellWidget(r, DIR, box)
             box.setCurrentText(s.direction)
-        t.clearSelection()
-        self._select([r for r in chosen if r < len(self.spots)])
+        t.select(chosen)
         t.blockSignals(False)
+        t.refresh()
         n = int(self.excluded.sum())
         self.b_allow.setText(f"{n} node(s) excluded · allow again")
         self.b_allow.setVisible(n > 0)
         for b in (self.b_use, self.b_csv):
             b.setEnabled(bool(self.spots))
-
-    def eventFilter(self, obj, ev):
-        if ev.type() == QEvent.Wheel and isinstance(obj, QComboBox):    # scroll the table, not the choice
-            ev.ignore()
-            return True
-        return super().eventFilter(obj, ev)
-
-    def _chosen(self) -> List[int]:
-        return sorted({i.row() for i in self.t_spots.selectedIndexes()})
-
-    def _select(self, chosen: List[int]):
-        sel = self.t_spots.selectionModel()
-        for r in chosen:
-            sel.select(self.t_spots.model().index(r, 0), sel.SelectionFlag.Select | sel.SelectionFlag.Rows)
 
     def _direction_chosen(self, box: QComboBox):
         r = next(r for r in range(self.t_spots.rowCount()) if self.t_spots.cellWidget(r, DIR) is box)
@@ -581,6 +643,7 @@ class PlacementTab(QWidget):
         s, note = self.spots[it.row()], ""
         if it.column() == KEEP:
             s.keep = it.checkState() == Qt.Checked
+            self._record()
             return
         if it.column() != NODE:
             return
@@ -603,6 +666,7 @@ class PlacementTab(QWidget):
 
     def _add_mode(self, on: bool):
         if on:
+            self.t_spots.a_click.setChecked(False)
             self.display.button(0).setChecked(True)
             self._play()
         self._draw()
@@ -624,30 +688,29 @@ class PlacementTab(QWidget):
         self._changed()
 
     def _grabbed(self, r: int):
-        self.t_spots.clearSelection()
-        self.t_spots.selectRow(r)
+        if not self.t_spots.a_click.isChecked():
+            self.t_spots.grabbed(r)
 
     def _moved(self, k: int):
-        rows, node = self._chosen(), int(self._pick[k])
+        rows, node = self.t_spots.chosen(), int(self._pick[k])
         if len(rows) == 1 and not any(s.node == node for s in self.spots):
             self._put(self.spots[rows[0]], node)
             self._changed()
 
-    def _delete(self):
-        rows = self._chosen()
+    def _delete(self, rows: List[int]):
         self.t_spots.clearSelection()
         self.spots = [s for r, s in enumerate(self.spots) if r not in rows]
         self._changed()
 
     def _exclude(self):
         p, radius = self.model.points if self.model is not None else None, 0.0
-        rows = self._chosen()
+        rows = self.t_spots.chosen()
         if p is None or not rows:
             return
         radius = max(self.distance.value() / 100, 0.01) * self.model.size
         for r in rows:
             self.excluded |= np.linalg.norm(p - p[self.spots[r].node], axis=1) < radius
-        self._delete()
+        self._delete(rows)
 
     def _allow(self):
         self.excluded[:] = False
@@ -655,7 +718,7 @@ class PlacementTab(QWidget):
 
     # ------------------------------------------------------------------ quality
     def _show_quality(self, *_):
-        q, m = self.quality, self.model
+        q = self.quality
         for x in self.mac_text:
             self.p_mac.removeItem(x)
         self.mac_text = []
@@ -716,6 +779,7 @@ class PlacementTab(QWidget):
     def _display_changed(self, k: int):
         if k == 1:
             self.b_add.setChecked(False)
+            self.t_spots.a_click.setChecked(False)
         self._play()
         self._draw()
 
@@ -766,8 +830,8 @@ class PlacementTab(QWidget):
                             alpha=0.25 if name == "edges" else 1.0, pull=0.0 if kind == TRIANGLES else 1e-4)
         if self.spots:
             at = np.array([s.node for s in self.spots])
-            chosen = self._chosen()
-            col = np.array([QColor(C.red if r in chosen else C.orange).getRgbF() for r in range(len(at))])
+            chosen, done = self.t_spots.chosen(), self.t_spots.numbered()
+            col = np.array([QColor(C.ok if r in done else C.red if r in chosen else C.orange).getRgbF() for r in range(len(at))])
             d = None if disp is None else disp[at]
             v.set_layer("sensors", POINTS, points[at], col, d, size=14, pull=1e-3)
             sticks, move = [], []
@@ -785,7 +849,13 @@ class PlacementTab(QWidget):
             v.handles = points[[s.node for s in self.spots]] if self.spots else np.zeros((0, 3))
             if self.b_add.isChecked():
                 v.text = "Click on the model to add a sensor · drag a sensor to move it"
-        v.setCursor(Qt.CrossCursor if self.b_add.isChecked() else Qt.OpenHandCursor)
+        ordering = not mode and self.t_spots.a_click.isChecked()
+        if ordering:
+            v.pick_points = np.zeros((0, 3))            # dragging rotates
+            v.text = (f"Click sensor number {self.t_spots.clicked_count + 1} · Backspace: undo · "
+                      "Esc or right-click: finish")
+        v.drawing = ordering
+        v.setCursor(Qt.CrossCursor if self.b_add.isChecked() or ordering else Qt.OpenHandCursor)
         v.update()
 
     # ------------------------------------------------------------------ results

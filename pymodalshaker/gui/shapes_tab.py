@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from dataclasses import replace
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
@@ -20,12 +21,13 @@ from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QPalette, QShor
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
                                QMenu, QMessageBox, QPushButton, QSlider, QSplitter, QTableWidget, QTableWidgetItem,
-                               QToolButton, QVBoxLayout, QWidget)
+                               QVBoxLayout, QWidget)
 
 from .. import fe, modal
 from . import view3d
 from .colors import C
 from .modal_fit import _Cancelled, _FillButton, _Job
+from .sensor_table import History, SensorTable
 from .view3d import LINES, POINTS, TRIANGLES, View3D
 
 NODE, FE, AXES, FLIP, X = 0, 1, 2, 3, 4                         # columns of the sensor table
@@ -92,6 +94,7 @@ class ModeShapesTab(QWidget):
         self._then = None
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
+        self.history = History()
         self.view: Optional[View3D] = None              # made when the tab is shown for the first time
 
         split = QSplitter(Qt.Horizontal)
@@ -162,8 +165,9 @@ class ModeShapesTab(QWidget):
         self.fe_info, self.test_info = QLabel(wordWrap=True), QLabel(wordWrap=True)
 
         # sensors
-        self.t_sens = t = self._table(["Node", "FE node", "Local axes", "Flip", "X", "Y", "Z"])
-        for c, tip in ((NODE, "Node number in the test. Typing a number that is taken swaps the two."),
+        self.t_sens = t = SensorTable(["Node", "FE node", "Local axes", "Flip", "X", "Y", "Z"], lambda: self._pos)
+        for c, tip in ((NODE, "Node number in the test. Typing a number that is taken swaps the two.\n"
+                              "Drag a row to give its sensor another number; the numbers in between move on."),
                        (FE, "Node number in the FE mesh"),
                        (AXES, "Which local axis is the outward surface normal. A sensor labelled 1+X measured along the "
                               "local X of node 1.\nAnother local axis is the direction in the surface closest to global Z."),
@@ -172,29 +176,28 @@ class ModeShapesTab(QWidget):
             t.horizontalHeaderItem(c).setToolTip(tip)
         t.itemChanged.connect(self._sensor_edited)
         t.itemSelectionChanged.connect(self._draw)
-        QShortcut(QKeySequence.Delete, t, self._remove_sensors, context=Qt.WidgetShortcut)
+        t.remove.connect(self._remove_sensors)
+        t.reordered.connect(self._renumber)
+        t.undo.connect(self._undo)
+        t.ordering.connect(self._order_mode)
+        t.m_order.addSeparator()
+        t.m_order.addAction("Close gaps: 1, 2, 3, …", self._close_gaps).setToolTip(
+            "Number without gaps in the present order. The lines follow.")
+        t.install(self)
         QShortcut(QKeySequence.Paste, t, self._paste, context=Qt.WidgetShortcut)
         self.b_pick = QPushButton("Click on model")
         self.b_pick.setCheckable(True)
-        self.b_pick.setToolTip("Click on the mesh to place the next test node; click on a sensor to remove it")
+        self.b_pick.setToolTip("Click on the mesh to place the next test node; click on a sensor to remove it, drag it to "
+                               "move it")
         self.b_pick.toggled.connect(self._pick_mode)
         self.b_add, self.m_add = self._menu_button("Add")
         self.m_add.aboutToShow.connect(self._fill_add_menu)
-        self.b_edit, m = self._menu_button("Edit", "Applies to the selected sensors, or to all if fewer than two are "
+        self.b_edit, m = self._menu_button("Axes", "Applies to the selected sensors, or to all if fewer than two are "
                                                    "selected")
-        sub = m.addMenu("Local axes")
         for name in fe.FRAMES[:-1]:
-            sub.addAction(name, lambda n=name: self._set_frames(n))
+            m.addAction(name, lambda n=name: self._set_frames(n))
+        m.addSeparator()
         m.addAction("Flip normals", self._flip)
-        m.addSeparator()
-        for k, a in enumerate("XYZ"):
-            m.addAction(f"Number around {a}", lambda k=k: self._number_ring(k)).setToolTip(
-                f"Give the node numbers in the order of the angle around the {a} axis (right-hand rule),\n"
-                "starting with the selected sensor")
-        m.addAction("Reverse numbering", self._reverse).setToolTip("The other way round, starting with the same sensor")
-        m.addSeparator()
-        m.addAction("Remove selected", self._remove_sensors)
-        m.addAction("Remove all", lambda: self._set_sensors([]))
         self.lines, self.faces = QLineEdit(), QLineEdit()
         self.lines.setPlaceholderText("1-2-3-4-1, 5-6")
         self.lines.setToolTip("Lines between test nodes: node numbers with dashes, several lines with commas")
@@ -262,7 +265,7 @@ class ModeShapesTab(QWidget):
         v.setContentsMargins(0, 0, 4, 0)
         v.addLayout(self._row(self.b_fe, self.b_more))
         v.addWidget(self.fe_info)
-        v.addWidget(QLabel("<b>Sensors</b>"))
+        v.addLayout(self.t_sens.heading("<b>Sensors</b>"))
         v.addWidget(self.t_sens, 1)
         v.addLayout(self._row(self.b_pick, self.b_add, self.b_edit))
         v.addLayout(self._row("Lines", self.lines, self.b_line, loop))
@@ -417,6 +420,11 @@ class ModeShapesTab(QWidget):
         self.view.clicked.connect(self._view_clicked)
         self.view.finished.connect(self._end_trace)
         self.view.undone.connect(self._undo_trace)
+        self.view.grabbed.connect(self._grabbed)
+        self.view.tapped.connect(self._tapped)
+        self.view.moved.connect(self._moved)
+        self.view.dropped.connect(lambda: self._everything())
+        self.t_sens.install_view(self.view)
         self.view_lay.addWidget(self.view)
         self._bounds()
         self._draw()
@@ -520,6 +528,7 @@ class ModeShapesTab(QWidget):
         if moved > 1e-3 * m.size:
             self._geometry_note += f" Sensors were moved to the nearest FE node, by up to {moved:.3g}."
             self._show_notes()
+        self._forget()
         self._bounds()
         self._show(GEOMETRY)
         self.model_changed.emit()
@@ -556,6 +565,7 @@ class ModeShapesTab(QWidget):
         self._everything(fill=True)
         self._bounds()
         self._show(GEOMETRY)
+        self._forget()
         self.model_changed.emit()
 
     def _browse_modes(self, parent: Optional[QWidget] = None):
@@ -646,6 +656,7 @@ class ModeShapesTab(QWidget):
         self._everything(fill=True)
         self._bounds()
         self._show(GEOMETRY)
+        self._forget()
         self.model_changed.emit()
 
     def _apply_geometry(self, g: Dict):
@@ -803,7 +814,7 @@ class ModeShapesTab(QWidget):
                 box.addItems(fe.FRAMES)
                 box.setItemText(len(fe.FRAMES) - 1, "Custom…")
                 box.setFocusPolicy(Qt.StrongFocus)
-                box.installEventFilter(self)
+                box.installEventFilter(t)
                 box.activated.connect(lambda i, b=box: self._frame_chosen(b, i))
                 t.setCellWidget(r, AXES, box)
             box.setCurrentIndex(fe.FRAMES.index(s.frame))
@@ -819,12 +830,7 @@ class ModeShapesTab(QWidget):
                 if r < len(self.sensors):
                     sel.select(t.model().index(r, 0), sel.SelectionFlag.Select | sel.SelectionFlag.Rows)
         t.blockSignals(False)
-
-    def eventFilter(self, obj, ev):
-        if ev.type() == QEvent.Wheel and isinstance(obj, QComboBox):    # scroll the table, not the choice
-            ev.ignore()
-            return True
-        return super().eventFilter(obj, ev)
+        t.refresh()
 
     def _frame_chosen(self, box: QComboBox, i: int):
         r = next(r for r in range(self.t_sens.rowCount()) if self.t_sens.cellWidget(r, AXES) is box)
@@ -872,7 +878,7 @@ class ModeShapesTab(QWidget):
             self._bounds()
 
     def _chosen(self) -> List[int]:
-        rows = sorted({i.row() for i in self.t_sens.selectedIndexes()})
+        rows = self.t_sens.chosen()
         return rows if len(rows) > 1 else list(range(len(self.sensors)))
 
     def _set_frames(self, name: str):
@@ -885,32 +891,101 @@ class ModeShapesTab(QWidget):
             self.sensors[r].flip = not self.sensors[r].flip
         self._everything()
 
-    def _number_ring(self, axis: int):
-        rows = [r for r in self._chosen() if self._placed(self.sensors[r])]
-        if len(rows) < 2:
+    # undo
+    def _record(self):
+        if self.view is None or not self.view.dragging:         # a drag is one step
+            key = [(s.node, s.fe, s.xyz, s.frame, s.flip, str(s.axes)) for s in self.sensors if self._placed(s)]
+            self.history.record((key, self.lines.text(), self.faces.text()),
+                                ([replace(s) for s in self.sensors], self.lines.text(), self.faces.text()))
+        self.t_sens.set_history(self.history)
+
+    def _undo(self, back: bool):
+        state = self.history.step(back)
+        if state is None:
             return
-        order = [rows[k] for k in fe.ring_order(self._pos[rows], axis)]
-        first = {i.row() for i in self.t_sens.selectedIndexes()}
-        if len(first) == 1 and (r := first.pop()) in order:
-            k = order.index(r)
-            order = order[k:] + order[:k]
-        self._renumber(order)
+        self.t_sens.a_click.setChecked(False)
+        self.t_sens.clearSelection()
+        self._trace = []
+        self.lines.setText(state[1])
+        self.faces.setText(state[2])
+        self._set_sensors([replace(s) for s in state[0]])
 
-    def _reverse(self):
-        rows = sorted((r for r in self._chosen() if self._placed(self.sensors[r])), key=lambda r: self.sensors[r].node)
-        self._renumber(rows[:1] + rows[:0:-1])
+    def _forget(self):
+        """Another model: nothing to go back to."""
+        self.history.clear()
+        self._record()
 
-    def _renumber(self, order: List[int]):
+    # selecting and moving in the 3-D view
+    def _grabbed(self, k: int):
+        if not self.t_sens.a_click.isChecked():
+            self.t_sens.grabbed(int(self._handles[k]))
+
+    def _tapped(self, k: int):
+        r = int(self._handles[k])
+        if self.t_sens.a_click.isChecked():
+            self.t_sens.tapped(r)
+        elif self.b_pick.isChecked():
+            self._remove_sensors([r])
+
+    def _moved(self, k: int):
+        rows, n = self.t_sens.chosen(), int(self.model.ids[self._pick_index[k]])
+        if len(rows) == 1 and not any(s.fe == n for s in self.sensors):
+            s = self.sensors[rows[0]]
+            s.fe, s.xyz = n, None
+            self._everything()
+
+    # order
+    def _order_mode(self, on: bool):
+        """Number the sensors by clicking on them."""
+        if on:
+            self.b_pick.setChecked(False)
+            self._draw_off()
+            self._show(GEOMETRY)
+            if self.view is not None:
+                self.view.setFocus()                    # for Esc and Backspace
+        self._draw()
+
+    def _relabel(self, new: Dict[int, Optional[int]]):
+        """Lines and faces after a change of the node numbers; None: the node is gone."""
+        self._trace = []
+        for edit in (self.lines, self.faces):
+            try:
+                chains = fe.parse_chains(edit.text())
+            except ValueError:
+                continue                                # shown below the tables
+            out = []
+            for c in chains:
+                closed = len(c) > 3 and c[0] == c[-1]
+                d = [n for n in (new.get(x, x) for x in (c[:-1] if closed else c)) if n is not None]
+                if closed and len(d) > 2:
+                    d.append(d[0])
+                if len(d) > 1:
+                    out.append(d)
+            if out != chains:
+                edit.setText(fe.format_chains(out))
+
+    def _close_gaps(self):
+        new = {s.node: k + 1 for k, s in enumerate(self.sensors)}
+        for s in self.sensors:
+            s.node = new[s.node]
+        self._relabel(new)
+        self._everything(fill=True)
+
+    def _renumber(self, order: List[int], rows: Sequence[int] = ()):
         """Give the numbers of these rows, ascending, in the new order."""
         for r, n in zip(order, sorted(self.sensors[r].node for r in order)):
             self.sensors[r].node = n
-        self.sensors.sort(key=lambda s: s.node)
-        self.t_sens.clearSelection()
         self._everything()
+        self.t_sens.select(rows)
 
-    def _remove_sensors(self):
-        rows = {i.row() for i in self.t_sens.selectedIndexes()}
+    def _remove_sensors(self, rows: Sequence[int]):
+        """The test nodes among them stay in the list, without a place."""
+        gone = {self.sensors[r].node: None for r in rows}
+        q = self._modes()
+        for p in q["points"] if q is not None else ():
+            gone.pop(int(p["node"]), None)
         self.t_sens.clearSelection()
+        self._relabel(gone)
         self._set_sensors([s for r, s in enumerate(self.sensors) if r not in rows])
 
     def _loop(self):
@@ -922,6 +997,7 @@ class ModeShapesTab(QWidget):
     def _pick_mode(self, on: bool):
         if on:
             self._draw_off()
+            self.t_sens.a_click.setChecked(False)
             self._show(GEOMETRY)
         self._draw()
 
@@ -933,6 +1009,7 @@ class ModeShapesTab(QWidget):
         """Draw lines or faces by clicking on the test nodes."""
         self._trace = []
         if on:
+            self.t_sens.a_click.setChecked(False)
             for b in (self.b_pick, self.b_line, self.b_face):
                 if b is not button:
                     b.setChecked(False)
@@ -985,6 +1062,9 @@ class ModeShapesTab(QWidget):
 
     def _end_trace(self):
         """Finish the line; if none is started, stop drawing."""
+        if self.t_sens.a_click.isChecked():
+            self.t_sens.a_click.setChecked(False)
+            return
         t, chains = self._trace, self._finished()
         if not t or chains is None:
             self._draw_off()
@@ -993,6 +1073,9 @@ class ModeShapesTab(QWidget):
             self._trace_changed(chains + ([t] if len(t) >= least else []), [])
 
     def _undo_trace(self):
+        if self.t_sens.a_click.isChecked():
+            self.t_sens.untap()
+            return
         chains = self._finished()
         if self._trace and chains is not None:
             self._trace_changed(chains, self._trace[:-1])
@@ -1007,12 +1090,8 @@ class ModeShapesTab(QWidget):
         if not self.b_pick.isChecked() or self.model is None:
             return
         n = int(self.model.ids[self._pick_index[k]])
-        s = next((s for s in self.sensors if s.fe == n), None)
-        if s is None:
+        if not any(s.fe == n for s in self.sensors):
             self._place([n])
-        else:
-            s.fe = None
-            self._everything(fill=True)
 
     # ------------------------------------------------------------------ calculation
     def _everything(self, *_, fill: bool = False):
@@ -1024,7 +1103,8 @@ class ModeShapesTab(QWidget):
             self.sensors = [s for s in self.sensors if self._placed(s) or s.node in want]
             have = {s.node for s in self.sensors}
             self.sensors += [fe.Sensor(n, frame=self._new_frame()) for n in want if n not in have]
-            self.sensors.sort(key=lambda s: s.node)
+        self.sensors.sort(key=lambda s: s.node)
+        self._record()
         m, note = self.model, ""
         self._pos = np.full((len(self.sensors), 3), np.nan)
         rows = {}                                       # sensor -> node of the mesh
@@ -1309,6 +1389,7 @@ class ModeShapesTab(QWidget):
         r, j = max(0, self.t_test.currentRow()), max(0, self.t_fe.currentRow())
         size = self._size()
         v.clear()
+        v.handles, v.pick_points = np.zeros((0, 3)), np.zeros((0, 3))
         at = np.flatnonzero(~np.isnan(self._pos).any(axis=1))
         pos = self._pos[at]
         points = m.points if m is not None else np.nan_to_num(self._pos)
@@ -1367,8 +1448,9 @@ class ModeShapesTab(QWidget):
                         pull=2e-4 if m is None else 0.012)      # straight lines cut through a curved surface
         if len(at) and k != FEM and k != EXPANDED:
             d = None if sens is None else sens[at]
-            rows = {i.row() for i in self.t_sens.selectedIndexes()} if k == GEOMETRY else ()
-            col = np.array([QColor(C.red if i in rows else C.orange).getRgbF() for i in at])
+            rows = self.t_sens.chosen() if k == GEOMETRY else ()
+            done = self.t_sens.numbered() if k == GEOMETRY else ()
+            col = np.array([QColor(C.ok if i in done else C.red if i in rows else C.orange).getRgbF() for i in at])
             v.set_layer("sensors", POINTS, pos, col, d, size=10, pull=6e-4)
             if d is not None:                           # measured displacement as a line from the rest position
                 stick, move = np.repeat(pos, 2, axis=0), np.repeat(d, 2, axis=0)
@@ -1384,16 +1466,24 @@ class ModeShapesTab(QWidget):
                 if has:
                     p = np.array([[self._pos[i], self._pos[i] + 0.07 * size * self._axes[i][a]] for i in has])
                     v.set_layer(f"axis{a}", LINES, p.reshape(-1, 3), getattr(C, name), size=2.0, pull=5e-4)
-        if k == GEOMETRY and self.b_pick.isChecked() and m is not None:
+        ordering = k == GEOMETRY and self.t_sens.a_click.isChecked()
+        if k == GEOMETRY and not drawing:
+            self._handles, v.handles = at, pos
+        if k == GEOMETRY and not drawing and not ordering and m is not None:       # sensors can be dragged on the mesh
             self._pick_index = np.flatnonzero(m.on_surface)
             new = np.full(len(points), -1)
             new[self._pick_index] = np.arange(len(self._pick_index))
             v.pick_points, v.pick_tris = points[self._pick_index], new[surf.tris]
+            v.reach = 40.0
+            v.setCursor(Qt.CrossCursor if self.b_pick.isChecked() else Qt.OpenHandCursor)
+        if ordering:
+            v.text = ("Click the sensor for the next number · Backspace: undo · "
+                      "Esc or right-click: finish")
+            v.setCursor(Qt.CrossCursor)
+        elif k == GEOMETRY and self.b_pick.isChecked() and m is not None:
             free = min((s.node for s in self.sensors if not self._placed(s)),
                        default=max((s.node for s in self.sensors), default=0) + 1)
             v.text = f"Click on the mesh to place node {free}"
-            v.setCursor(Qt.CrossCursor)
-            v.reach = 40.0
         elif drawing:
             self._pick_index, v.reach = at, 25.0
             v.pick_points, v.pick_tris = pos, np.zeros((0, 3), int)      # the mesh is transparent meanwhile
@@ -1409,10 +1499,9 @@ class ModeShapesTab(QWidget):
                 v.text = f"From node {self._trace[-1]}: click the next one · " + (
                     "click the first corner again to close" if face else "Esc or right-click ends the line") + \
                     " · Backspace takes back"
-        else:
-            v.pick_points = np.zeros((0, 3))
+        elif k != GEOMETRY or m is None:
             v.setCursor(Qt.OpenHandCursor)
-        v.drawing = drawing
+        v.drawing = drawing or ordering
         v.rubber = t[-1] if drawing and t else None
         v.setMouseTracking(v.rubber is not None)
         v.update()

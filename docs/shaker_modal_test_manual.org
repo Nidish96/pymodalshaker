@@ -876,11 +876,16 @@ the mesh and then use /More → Add FE modes from another file…/.
 
 ** Sensors
 - *Place on the mesh*: /Click on model/, then click the nodes in the order of the test; a click on a sensor takes
-  it off. /Add/ places all nodes of a group, or typed FE node numbers. Typed coordinates move a sensor to the
+  it off. Drag a sensor over the mesh to move it. /Add/ places all nodes of a group, or typed FE node numbers. Typed coordinates move a sensor to the
   nearest node.
 - *Numbers*: groups come in the order of the FE numbers, which is rarely that of the test. Select node 1 and use
-  /Edit → Number around Z/ (or X, Y), and /Reverse numbering/ if the test went the other way round. Typing a number
-  that is taken swaps the two sensors.
+  /Order → Around Z/ (or X, Y), and /Reverse/ if the test went the other way round. /Order → By clicking on the model/
+  numbers the sensors as you click them. Drag a row, or use ▲ and ▼, to move a sensor to another number; the numbers
+  in between move on. Typing a number that is taken swaps the two sensors. Lines are given by node numbers, so they
+  connect the new places afterwards. /Close gaps/ numbers without gaps; the lines follow.
+- *Select and delete*: click the sensor on the model or its row (Ctrl or Shift for several), then press Delete. The
+  right mouse button on either opens a menu. A node that the measured modes need stays in the list without a place.
+  Ctrl+Z takes back any change of the sensors and lines, Ctrl+Shift+Z repeats it.
 - *Local axes*: with /Normal = X/ the outward surface normal is the local X axis of the sensor. A channel labelled
   1+X then measured along the normal of node 1, 1-X against it. The local Z is the direction in the surface closest
   to the global Z, and Y completes the right-handed system. (With /Normal = Z/ the local Y is closest to the global
@@ -945,13 +950,15 @@ None of them guarantees the best possible set, and they know only the FE model: 
 up to you.
 
 ** Quality
-The AutoMAC compares the modes with each other at the sensors only. A large value off the diagonal means that the test
+/What am I looking at?/ explains the plots in a few lines. The AutoMAC compares the modes with each other at the sensors only. A large value off the diagonal means that the test
 cannot tell these two modes apart. The lower plot shows the largest of these values for other numbers of sensors; click on it to
 choose a number. /Good/ means at most 0.1 with a condition number below 5, /Usable/ at most 0.25 and below 20. These limits are rules
 of thumb. The /Benefit map/ colours the surface by what one more sensor would add there.
 
 ** Adjusting
 - Drag a sensor over the model to move it. /Add by click/ adds sensors. Node and direction can also be changed in the table.
+- The order of the rows is the numbering. Drag rows, use ▲ and ▼, or /Order/ (by clicking on the model, around or along an
+  axis, reverse). Selecting, deleting and undo work as in the Mode Shapes tab.
 - /Weight/ in the table tells how much depends on a sensor: near 1, the modes cannot be told apart without it.
 - /Keep/: the next estimate does not change this sensor. It is ticked when you add or change a sensor yourself.
 - /Not here/ deletes the selected sensors and excludes the places around them from the next estimate.
