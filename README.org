@@ -754,7 +754,7 @@ The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode sh
    table) zooms to the selected mode; only the view changes, not the band. /Zoom: Band/ goes back.
 3. *Fit*: choose the method, the maximum model order and its step, and switch on
    /Stabilization diagram/. It appears on the same plot (right axis: model order) and then follows every
-   change of the band and the settings.
+   change of the band and the settings. The button fills from left to right while the poles are computed.
    - /PolyMAX (polyreference LSCF)/: clean diagrams, the usual first choice; damping tends low when the
      FRFs are noisy.
    - /RFP (rational fraction polynomial)/: one step, fast; over-weights the high frequencies, so it can miss
@@ -775,10 +775,13 @@ The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode sh
    least squares); pick every visible mode in the band first. /Unrefine/ goes back.
 5. *Shapes*: complex or real (normal) modes, with residual terms for the modes below and above the
    band. The bars show the shape of the selected mode.
-6. *Save modes...* writes =<name>.json= (everything), =.csv= (one row per mode and response) and =.uff=
+6. *Save modes...* writes =<name>.json= (everything), =.csv= (one row per mode and point) and =.uff=
    (mode shapes, dataset 55; motion responses only). If a response was measured at the node and axis of
    the reference (drive point), the shapes are mass-normalised in SI units (1/√kg); otherwise their
    largest component is 1.
+   With more references than responses (roving hammer), the shapes cover the excitation points, by
+   reciprocity. If sensor and force have opposite signs at the drive point although the labels say
+   otherwise, the sign is corrected and the tab tells you to check the directions.
 
 The indicator functions, the LSCF pole solver and the shape fit follow the algorithms of
 [[https://github.com/sandialabs/sdynpy][SDynPy]] (Sandia National Laboratories, GPL v3), rewritten for this app; SDynPy itself is not needed.

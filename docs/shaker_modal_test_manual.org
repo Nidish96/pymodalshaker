@@ -791,7 +791,8 @@ FRFs/ keep the measured direction and the measured data.
    the table) zooms to the selected mode. Only the view changes, never the band or the poles;
    /Zoom: Band/ goes back.
 4. Choose the fit method, the maximum order and its step, and switch on *Stabilization diagram*. It is
-   drawn on the same plot (right axis: model order) and follows every change of band and settings.
+   drawn on the same plot (right axis: model order) and follows every change of band and settings. The button
+   fills from left to right while the poles are computed.
 5. Click a pole to pick it; click it again to remove it (or use /Remove/). The synthesized FRFs, the fit
    quality and the table (f, ζ, modal phase collinearity MPC) are updated after every click.
 6. If needed, *Refine* adjusts the frequency and damping of all picked modes together, so that the
@@ -831,11 +832,21 @@ No method is best for all data. If two of them agree on a mode, it is most likel
 | File          | Content                                                                                      |
 |---------------+----------------------------------------------------------------------------------------------|
 | =<name>.json= | everything: source, settings, frequencies, damping, orders, MPC and complex shapes            |
-| =<name>.csv=  | one row per mode and response                                                                |
+| =<name>.csv=  | one row per mode and point                                                                   |
 | =<name>.uff=  | mode shapes as dataset 55 (motion responses, global X/Y/Z per node)                          |
 
 With a response at the node and axis of the reference (*drive point*), the shapes are mass-normalised in
 SI units (1/√kg). Without one the largest component is 1, and the tab says so.
+
+*Roving hammer.* With more references than responses, for example 2 fixed sensors and 8 excited points, the
+shapes cover the excited points (by reciprocity), plus sensors at points that were not excited. All drive
+points together give the scaling.
+
+*Messages about the drive point.* /Opposite signs/: the measured signs contradict the labels, usually because
+the hammer pushed towards the negative axis but is labelled positive (or the reverse). The sign is corrected
+for the scaling; correct the direction under /Labels…/ to remove the message. /Phase more than 45° off/: the
+mass normalisation of these modes is uncertain; look for noise, a mode that hardly moves at the drive point,
+or a wrong /FRF type/.
 
 The algorithms follow SDynPy (Sandia National Laboratories, GPL v3).
 

@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
@@ -29,28 +29,87 @@ from .modal_labels import LabelDialog
 from .plots import export_dialog
 
 AXIS_W, RIGHT_W = 66, 46              # equal axis widths keep the x axes of all plots aligned
+FILL_REST = "#6f7f78"                 # the part of the button that is not filled yet
 PICK_RADIUS = 14                      # px: how close a click has to be to a pole
 TYPES = {"Auto (from units)": None, "Acceleration": 2, "Velocity": 1, "Displacement": 0}
 
 
 class _Signals(QObject):
     done = Signal(object)             # Poles, or the exception
+    progress = Signal(float)          # 0…1
+
+
+class _Cancelled(Exception):
+    pass
 
 
 class _PoleJob(QRunnable):
     def __init__(self, kwargs: Dict):
         super().__init__()
         self.kwargs, self.signals = kwargs, _Signals()
+        self.cancel = False                     # set to stop at the next step
+
+    def _progress(self, x: float):
+        if self.cancel:
+            raise _Cancelled
+        self.signals.progress.emit(x)
 
     def run(self):
         try:
-            res = modal.stabilization(**self.kwargs)
+            res = modal.stabilization(**self.kwargs, progress=self._progress)
         except Exception as e:
             res = e
         try:
             self.signals.done.emit(res)
         except RuntimeError:          # the window was closed meanwhile
             pass
+
+
+class _FillButton(QPushButton):
+    """Checkable button that fills from left to right while its calculation runs."""
+
+    STYLE = ("QPushButton {{ padding: 6px; font-weight: bold }} "
+             "QPushButton:checked {{ background: {}; color: white; border: 1px solid #2c6e49; border-radius: 3px }}")
+    DELAY = 200                                 # ms: no flicker for quick calculations
+
+    def __init__(self, text: str):
+        super().__init__(text, checkable=True)
+        self._text, self._x, self._target = text, 0.0, 0.0
+        self._wait = QTimer(self, singleShot=True, interval=self.DELAY)
+        self._wait.timeout.connect(self._move)
+        self._anim = QVariantAnimation(self, duration=250)
+        self._anim.valueChanged.connect(self._paint)
+        self.setStyleSheet(self.STYLE.format(SOLID["go"]))
+
+    def start(self):
+        self.finish()
+        self._x = self._target = 0.0
+        self._wait.start()
+
+    def set_progress(self, x: float):
+        self._target = x
+        if not self._wait.isActive():
+            self._move()
+
+    def finish(self):
+        self._wait.stop()
+        self._anim.stop()
+        self.setText(self._text)
+        self.setStyleSheet(self.STYLE.format(SOLID["go"]))
+
+    def _move(self):
+        self._anim.stop()
+        self._anim.setStartValue(self._x)
+        self._anim.setEndValue(self._target)
+        self._anim.start()
+
+    def _paint(self, x: float):
+        self._x = x
+        a = min(max(x, 0.0), 0.998)
+        self.setText(f"{self._text} · {100 * x:.0f} %")
+        self.setStyleSheet(self.STYLE.format(
+            f"qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {SOLID['go']}, stop:{a:.4f} {SOLID['go']}, "
+            f"stop:{a + 0.001:.4f} {FILL_REST}, stop:1 {FILL_REST})"))
 
 
 class _RangeZoomBox(pg.ViewBox):
@@ -204,11 +263,9 @@ class ModalFitTab(QWidget):
         self.frf_type.currentIndexChanged.connect(self._data_changed)
         self.shape_type.currentIndexChanged.connect(self._update_fit)
 
-        self.stab = QPushButton("Stabilization diagram", checkable=True)
+        self.stab = _FillButton("Stabilization diagram")
         self.stab.setToolTip("Fit poles of increasing order in the band and show them on the plot.\n"
                              "While it is on, the diagram follows every change of the band and the settings.")
-        self.stab.setStyleSheet(f"QPushButton {{ padding: 6px; font-weight: bold }} QPushButton:checked "
-                                f"{{ background: {SOLID['go']}; color: white }}")
         self.stab.toggled.connect(self._stab_toggled)
 
         form = QFormLayout()
@@ -703,6 +760,9 @@ class ModalFitTab(QWidget):
         ax.setWidth(RIGHT_W)
         if on:
             self._start_job()
+        elif self._busy:                        # switched off: stop the calculation
+            self._again = self._job.cancel = True
+            self.stab.finish()
         self._draw_poles()
         self._message()
 
@@ -714,7 +774,7 @@ class ModalFitTab(QWidget):
         if self.data is None or not self.stab.isChecked():
             return
         if self._busy:                                  # run again with the newest settings
-            self._again = True
+            self._again = self._job.cancel = True
             return
         self._busy, self._again = True, False
         self._job_key = self._key
@@ -725,11 +785,14 @@ class ModalFitTab(QWidget):
                                   z_tol=self.z_tol.value() / 100))
         self._job.setAutoDelete(False)
         self._job.signals.done.connect(self._job_done, Qt.QueuedConnection)
+        self._job.signals.progress.connect(self.stab.set_progress, Qt.QueuedConnection)
+        self.stab.start()
         self._message("Fitting poles…")
         self._pool.start(self._job)
 
     def _job_done(self, res):
         self._busy = False
+        self.stab.finish()
         if self._again or self._job_key != self._key:   # outdated: settings or data set changed meanwhile
             self._start_job()
             return
@@ -742,6 +805,8 @@ class ModalFitTab(QWidget):
     def shutdown(self):
         """Wait for a running pole fit (called when the app closes)."""
         self._again = False
+        if self._busy:
+            self._job.cancel = True
         self._timer.stop()
         self._pool.waitForDone(10000)
 
@@ -925,10 +990,7 @@ class ModalFitTab(QWidget):
         self.b_refine.setEnabled(self.fit is not None)
         self.b_refine.setText("Unrefine" if n and all(q.get("refined") for q in self.picks) else "Refine")
         self.b_save.setEnabled(self.fit is not None)
-        note = err or self._twins()
-        if not note and self.fit is not None and not self.fit.scaled.all():
-            note = "No usable drive point: shapes of " + ("all modes" if not self.fit.scaled.any() else "some modes") \
-                   + " are scaled to a maximum of 1."
+        note = err or self._twins() or (self.fit.note if self.fit is not None else "")
         self.hint.setText(note)
         self.hint.setVisible(bool(note))
         self._draw_mode_lines()
@@ -956,14 +1018,14 @@ class ModalFitTab(QWidget):
             return
         phi = self.fit.shapes[:, r]
         phi = np.real(phi * np.exp(-0.5j * np.angle(np.sum(phi ** 2))))      # best real line
-        units = np.array([x["units"] for x in self.resp])
+        units = np.array(["motion" if modal.is_motion(x) else x["units"] for x in self.fit.points])
         for u in set(units):
             phi[units == u] /= np.max(np.abs(phi[units == u])) or 1.0
         x = np.arange(phi.size)
         self.bars.setOpts(x=x, height=phi, width=0.6)
         self.p_shape.setXRange(-0.6, phi.size - 0.4, padding=0)
         every = max(1, int(np.ceil(phi.size / 9)))
-        self.p_shape.getAxis("bottom").setTicks([[(int(i), modal.dof(modal.aligned(self.resp[i]))) for i in x[::every]]])
+        self.p_shape.getAxis("bottom").setTicks([[(int(i), modal.dof(self.fit.points[i])) for i in x[::every]]])
 
     # ------------------------------------------------------------------ drawing
     def _mif_kind(self) -> str:

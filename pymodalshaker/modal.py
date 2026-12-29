@@ -27,7 +27,7 @@ import json
 import os
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -113,6 +113,11 @@ def sign(r: Dict) -> int:
     vector = (r["units"] in _UNITS or r["units"] in _FORCE or not r["units"] or "derivative" in r
               or r["sensor_type"].startswith(("Accel", "Force")))
     return -1 if vector and r["direction"].startswith("-") else 1
+
+
+def is_motion(r: Dict) -> bool:
+    """A point of a mode shape that is a displacement in SI units (not strain, pressure...)."""
+    return bool(r.get("excitation")) or r["units"] in _UNITS
 
 
 def aligned(r: Dict) -> Dict:
@@ -334,6 +339,7 @@ def _plscf(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
         Y = -(X[:, :, None] * H[o].T[:, None, :]).reshape(nf, -1)
         G += np.real(Y.conj().T @ Y)
         W[o] = np.linalg.solve(Lc, np.real(X.conj().T @ Y))   # leading rows are valid for every order
+        yield (o + 1) / no
     done = 0
     for n in orders:
         n = int(n)
@@ -386,6 +392,7 @@ def _rfp(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
         Y = Hj[:, None] * Q[:, :P + 1]
         G += np.real(Y.conj().T @ Y)
         W[j] = np.real(Q.conj().T @ Y)
+        yield (j + 1) / len(W)
     done = 0
     for n in orders:
         n = int(n)
@@ -514,12 +521,17 @@ def _fds(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
 _SOLVERS = {"plscf": _plscf, "rfp": _rfp, "irfp": _irfp, "ptd": _ptd, "era": _era, "fds": _fds}
 
 
+# share of the computing time spent before the first order (typical, for the progress bar)
+_SETUP = {"plscf": 0.95, "rfp": 0.5, "irfp": 0.04, "ptd": 0.85, "era": 0.95, "fds": 0.6}
+
+
 def stabilization(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, band: Tuple[float, float], max_order: int,
                   step: int, method: str = "plscf", f_tol: float = 0.01, z_tol: float = 0.05,
-                  mac_min: float = 0.95) -> Poles:
+                  mac_min: float = 0.95, progress: Optional[Callable[[float], None]] = None) -> Poles:
     """Poles of every model order in `band`. A pole is compared with the closest one of the next lower
     order: FREQ_STABLE if the frequency changed by less than f_tol (relative), STABLE if also the
-    damping changed by less than z_tol and, with several references, the participation agrees."""
+    damping changed by less than z_tol and, with several references, the participation agrees.
+    `progress` is called with the share done, 0…1; an exception raised in it stops the calculation."""
     sel = (freqs >= band[0]) & (freqs <= band[1])
     nf, orders = int(sel.sum()), model_orders(max_order, step)
     if not orders.size:
@@ -533,8 +545,15 @@ def stabilization(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, band: Tup
     H = H / (scale or 1.0)
     ni = H.shape[1]
     out = {k: [] for k in ("order", "f", "zeta", "L", "status")}
-    last = None
-    for n, (p, L) in zip(orders, _SOLVERS[method](H, w, orders)):
+    last, k = None, 0
+    report = progress or (lambda x: None)
+    setup, cost = _SETUP[method], np.cumsum(orders ** 1.5)     # high orders take longer
+    report(0.0)
+    for item in _SOLVERS[method](H, w, orders):
+        if isinstance(item, float):                            # share of the set-up done
+            report(setup * item)
+            continue
+        (p, L), n = item, orders[k]
         f = np.abs(p) / (2 * np.pi)
         keep = (f >= band[0]) & (f <= band[1])
         p, f = p[keep], f[keep]
@@ -556,8 +575,10 @@ def stabilization(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, band: Tup
             st[fs] = FREQ_STABLE
             st[fs & zs & ms] = STABLE
         last = (f, zeta, L)
-        for k, v in zip(out, (np.full(p.size, n), f, zeta, L, st)):
-            out[k].append(v)
+        for key, v in zip(out, (np.full(p.size, n), f, zeta, L, st)):
+            out[key].append(v)
+        report(setup + (1 - setup) * float(cost[k] / cost[-1]))
+        k += 1
     return Poles(**{k: np.concatenate(v) for k, v in out.items()})
 
 
@@ -613,12 +634,14 @@ def real_participation(L: np.ndarray) -> np.ndarray:
 class Fit:
     f: np.ndarray                       # (n,) Hz
     zeta: np.ndarray
-    shapes: np.ndarray                  # (n_resp, n) SI-scaled; real modes: zero imaginary part
+    points: List[Dict]                  # the rows of shapes: the responses, or the references (roving hammer)
+    shapes: np.ndarray                  # (n_points, n) SI-scaled; real modes: zero imaginary part
     scaled: np.ndarray                  # (n,) bool: mass-normalised through a drive point
     mpc: np.ndarray                     # (n,) modal phase collinearity, 0…1
     synth: np.ndarray                   # (n_resp, n_ref, nf), NaN outside the fitted bands
     quality: np.ndarray                 # (n_resp, n_ref) 1 − Σ|H−Ĥ|²/Σ|H|² over the fitted bands
     total: float = float("nan")
+    note: str = ""                      # about the scaling
     bands: List[Tuple[float, float]] = field(default_factory=list)
 
 
@@ -636,14 +659,16 @@ def fit_modes(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L, b
               references: List[Dict], real_modes: bool = False, lower: bool = True, upper: bool = True) -> Fit:
     """Least-squares mode shapes for the chosen poles (f, zeta, L (n, n_ref)). Each pole is fitted over
     its own band; overlapping bands are merged and separate bands are fitted independently, each with
-    its own residuals."""
+    its own residuals. With more references than responses (roving hammer) L is only the starting value:
+    A and L are then fitted in turn."""
     f, zeta = np.asarray(f, float), np.asarray(zeta, float)
     n, (no, ni, nf) = f.size, H.shape
     w_n = 2 * np.pi * f
     p = w_n * (-zeta + 1j * np.sqrt(1 - zeta ** 2))
-    L = np.asarray(L, complex).reshape(n, ni)
+    L = np.array(L, complex).reshape(n, ni)
     if real_modes:
         L = real_participation(L).astype(complex)
+    rove = _roving(responses, references)
     A = np.zeros((no, n), complex)
     synth = np.full(H.shape, np.nan + 0j)
     merged = merge_bands(bands)
@@ -653,18 +678,35 @@ def fit_modes(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L, b
         if not sel.any():
             continue
         w, k = 2 * np.pi * freqs[sel], int(m.sum())
+        coef = lambda c: (c[:k] if real_modes else c[:k] + 1j * c[k:2 * k])
+        for _ in range(3 if rove else 0):
+            for d in np.unique(deriv):
+                o = np.flatnonzero(deriv == d)
+                K = _kernel(w, p[m], L[m], int(d), real_modes, lower, upper).reshape(ni * w.size, -1)
+                A[np.ix_(o, m)] = coef(_lstsq(K, np.moveaxis(H[o][..., sel], 0, -1).reshape(ni * w.size, -1))).T
+            size = np.sqrt(np.mean(np.abs(H[..., sel]) ** 2, axis=(1, 2)))[:, None, None] + 1e-300
+            K = np.empty((no, w.size, 0))
+            for d in np.unique(deriv):                         # the same with responses and references swapped
+                x = _kernel(w, p[m], A[:, m].T, int(d), real_modes, lower, upper)
+                K = np.zeros_like(x) if not K.size else K
+                K[deriv == d] = x[deriv == d]
+            c = _lstsq((K / size).reshape(no * w.size, -1), np.moveaxis(H[..., sel] / size, 1, -1).reshape(-1, ni))
+            L[m] = _unit_rows(coef(c).astype(complex))
+            if real_modes:
+                L[m] = L[m].real
         for d in np.unique(deriv):
             o = np.flatnonzero(deriv == d)
             K = _kernel(w, p[m], L[m], int(d), real_modes, lower, upper).reshape(ni * w.size, -1)
             B = np.moveaxis(H[o][..., sel], 0, -1).reshape(ni * w.size, o.size)
             c = _lstsq(K, B)
-            A[np.ix_(o, m)] = (c[:k] if real_modes else c[:k] + 1j * c[k:2 * k]).T
+            A[np.ix_(o, m)] = coef(c).T
             synth[np.ix_(o, np.arange(ni), sel)] = np.moveaxis((K @ c).reshape(ni, w.size, o.size), -1, 0)
     ok = np.isfinite(synth[0, 0])
     err = np.sum(np.abs(H[..., ok] - synth[..., ok]) ** 2, axis=-1)
     ref = np.sum(np.abs(H[..., ok]) ** 2, axis=-1) + 1e-300
-    shapes, scaled = _scale(A, L, p, real_modes, responses, references)
-    return Fit(f, zeta, shapes, scaled, mpc(A), synth, 1 - err / ref, float(1 - np.mean(err / ref)), merged)
+    points, shapes, scaled, note = _scale(A, L, p, real_modes, responses, references)
+    return Fit(f, zeta, points, shapes, scaled, mpc(L.T if rove else A), synth, 1 - err / ref,
+               float(1 - np.mean(err / ref)), note, merged)
 
 
 def refine_poles(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L, bands, real_modes: bool = False,
@@ -704,30 +746,78 @@ def refine_poles(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L
     return f, zeta
 
 
+def _roving(responses: List[Dict], references: List[Dict]) -> bool:
+    """More excitation than response points (roving hammer): the shapes are read at the excitation points."""
+    return len(references) > len(responses) and len({r["units"] for r in references}) == 1
+
+
+def _modes(r) -> str:
+    return ("Mode " if len(r) == 1 else "Modes ") + ", ".join(str(k + 1) for k in r)
+
+
 def _scale(A, L, p, real_modes, responses, references):
-    """Mass-normalised shapes in SI units (φ in 1/√kg) through a drive point (response and reference at
-    the same node and axis); without a usable one, the largest component becomes 1. The shapes are along
-    the positive axes: channels measured along a negative one are multiplied by -1."""
-    fr = np.array([_UNITS.get(r["units"], (0, 1.0))[1] for r in responses])
-    fi = np.array([_FORCE.get(r["units"], 1.0) for r in references])
-    fr = fr * [sign(r) for r in responses]
-    fi = fi * [sign(r) for r in references]
-    A, Lsi = A * fr[:, None], L / fi
-    dps = [(o, i) for o, r in enumerate(responses) for i, q in enumerate(references)
-           if r["units"] in _UNITS and q["units"] in _FORCE and r["direction"] and q["direction"]
-           and r["node"] == q["node"] and r["direction"][1:] == q["direction"][1:]]
-    out, scaled = np.zeros_like(A), np.zeros(p.size, bool)
-    for r in range(p.size):
-        # φ_o φ_i: real modes A L; complex modes 2jω_d A L (equal for proportional damping)
-        g = 1.0 if real_modes else 2j * p[r].imag
-        v = [(g * A[o, r] * Lsi[r, i], o) for o, i in dps]
-        v = max(v, key=lambda x: x[0].real, default=None)
-        if v is not None and v[0].real > 0 and v[0].real > abs(v[0].imag) and A[v[1], r] != 0:
-            out[:, r] = A[:, r] * np.sqrt(v[0]) / A[v[1], r]
+    """Shapes in SI units along the positive axes, from the residues A Lᵀ (channels measured along a
+    negative axis are multiplied by -1). By reciprocity A and L are the same shape at the responses and at
+    the references; all drive points (response and reference at the same node and axis) together give the
+    factor between them, and so the mass-normalised shape φ in 1/√kg. Without one the largest component is 1.
+    Returns (points, shapes (n_points, n), scaled (n,), note)."""
+    a = A * np.array([sign(r) * _UNITS.get(r["units"], (0, 1.0))[1] for r in responses])[:, None]
+    # φ_o φ_i: real modes A L; complex modes 2jω_d A L (equal for proportional damping)
+    b = (L / np.array([sign(r) * _FORCE.get(r["units"], 1.0) for r in references])).T
+    b = b * (1.0 if real_modes else 2j * p.imag)
+    resp, refs = [aligned(r) for r in responses], [dict(aligned(r), excitation=True) for r in references]
+    rove, n = _roving(responses, references), p.size
+    pairs = [(o, i) for o, r in enumerate(resp) for i, q in enumerate(refs)
+             if r["direction"] and dof(r) == dof(q)
+             and (r["units"] in _UNITS or not r["units"] or "derivative" in r)]
+    dps = [(o, i) for o, i in pairs if resp[o]["units"] in _UNITS and refs[i]["units"] in _FORCE]
+    points, out, scaled, notes = (refs if rove else resp), (b if rove else a).copy(), np.zeros(n, bool), []
+    if dps:
+        at = ", ".join(dict.fromkeys(dof(resp[o]) for o, _ in dps))
+        o, i = (np.array(x) for x in zip(*dps))
+        if rove:                                               # sensors at points that were not excited
+            hit = {dof(q) for q in refs}
+            extra = [k for k, r in enumerate(resp) if r["units"] in _UNITS and dof(r) not in hit]
+            points, out = refs + [resp[k] for k in extra], np.vstack([b, a[extra]])
+        flipped, odd = [], []
+        for r in range(n):
+            x, y = a[o, r], b[i, r]
+            v = np.sum(x * y)                                  # Σ φ², real and positive for a drive point
+            if not abs(v):
+                continue
+            if v.real < 0:
+                y, v = -y, -v
+                flipped.append(r)
+            if abs(np.angle(v)) > np.pi / 4:
+                odd.append(r)
+            al = np.sqrt(np.sum(x.conj() * y + 0j) / np.sum(np.abs(x) ** 2))         # least squares: al x = y / al
+            k = np.argmax(np.abs(x))
+            al = al if (al * x[k]).real >= 0 else -al
+            if rove:
+                out[:len(refs), r] = b[:, r] * (-1 if r in flipped else 1) / al
+                out[len(refs):, r] = a[extra, r] * al
+            else:
+                out[:, r] = a[:, r] * al
             scaled[r] = True
-        else:
-            out[:, r] = A[:, r] / (A[np.argmax(np.abs(A[:, r])), r] or 1.0)
-    return out, scaled
+        sure = [r for r in flipped if r not in odd]
+        if sure:
+            who = "All modes" if len(sure) == n else _modes(sure)
+            notes.append(f"{who}: sensor and force have opposite signs at the drive point {at}, which contradicts the "
+                         "labels. The sign was corrected; check the directions in Labels… (did the hammer push towards "
+                         "the negative axis?).")
+        if odd:
+            notes.append(f"{_modes(odd)}: the phase at the drive point {at} is more than 45° off, so the mass "
+                         "normalisation is uncertain (noise, a weak mode there, or a wrong FRF type).")
+    elif pairs:
+        r, q = resp[pairs[0][0]], refs[pairs[0][1]]
+        bad = r if r["units"] not in _UNITS else q
+        notes.append(f"Drive point {dof(r)} found, but the unit '{bad['units']}' of {bad['name']} is unknown: shapes are "
+                     "scaled to a maximum of 1.")
+    else:
+        notes.append("No response at the node and axis of a reference (drive point): shapes are scaled to a maximum of 1.")
+    for r in np.flatnonzero(~scaled):
+        out[:, r] = out[:, r] / (out[np.argmax(np.abs(out[:, r])), r] or 1.0)
+    return points, out, scaled, " ".join(notes)
 
 
 def mpc(A: np.ndarray) -> np.ndarray:
@@ -746,14 +836,15 @@ def save_model(path: str, data: FRFData, resp_idx: Sequence[int], estimator: str
     stem = os.path.splitext(path)[0]
     resp = [aligned(data.responses[i]) for i in resp_idx]
     model = {
-        "format": "pymodalshaker modal model", "version": 1, "app_version": __version__,
+        "format": "pymodalshaker modal model", "version": 2, "app_version": __version__,
         "created": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "source": {"name": data.name, "folder": data.folder, "frfs": data.source, "estimator": estimator},
         "settings": settings, "fit_quality": fit.total, "fitted_bands_Hz": fit.bands,
-        "scaling": "mass_normalized: shape in SI units, 1/sqrt(kg) for motion responses; otherwise the largest "
+        "scaling": "The rows of the shapes are the points (excitation: read at a force by reciprocity). "
+                   "mass_normalized: shape in SI units, 1/sqrt(kg) for motion responses; otherwise the largest "
                    "component is 1. Complex shapes satisfy phi_o*phi_i = 2j*w_d*residue. Channels with a measured_direction were "
                    "measured along that negative axis and are given here along the positive one.",
-        "responses": resp, "references": [aligned(r) for r in data.references],
+        "points": fit.points, "responses": resp, "references": [aligned(r) for r in data.references],
         "modes": [{"frequency_Hz": float(fit.f[r]), "damping_ratio": float(fit.zeta[r]), "mpc": float(fit.mpc[r]),
                    "mass_normalized": bool(fit.scaled[r]), "method": q["method"], "order": int(q["order"]),
                    "refined": bool(q.get("refined")),
@@ -764,23 +855,24 @@ def save_model(path: str, data: FRFData, resp_idx: Sequence[int], estimator: str
         json.dump(model, fh, indent=2, ensure_ascii=False)
     with open(files[1], "w", newline="", encoding="utf-8") as fh:
         wr = csv.writer(fh)
-        wr.writerow(["mode", "frequency_Hz", "damping_percent", "mpc", "mass_normalized", "response", "node",
+        wr.writerow(["mode", "frequency_Hz", "damping_percent", "mpc", "mass_normalized", "point", "node",
                      "direction", "shape_re", "shape_im", "shape_abs", "shape_phase_deg"])
         for r in range(fit.f.size):
-            for o, q in enumerate(resp):
+            for o, q in enumerate(fit.points):
                 z = fit.shapes[o, r]
                 wr.writerow([r + 1, f"{fit.f[r]:.8g}", f"{100 * fit.zeta[r]:.6g}", f"{fit.mpc[r]:.5f}",
                              int(fit.scaled[r]), q["name"], q["node"], q["direction"], f"{z.real:.8g}",
                              f"{z.imag:.8g}", f"{abs(z):.8g}", f"{np.degrees(np.angle(z)):.5g}"])
-    if _write_uff55(stem + ".uff", fit, resp, bool(settings.get("real_modes")), data.name):
+    if _write_uff55(stem + ".uff", fit, fit.points, bool(settings.get("real_modes")), data.name):
         files.append(stem + ".uff")
     return files
 
 
 def load_model(path: str) -> Dict:
-    """A saved modal model (JSON); adds 'shapes' (n_resp, n_modes) complex, 'f' and 'zeta' arrays."""
+    """A saved modal model (JSON); adds 'shapes' (n_points, n_modes) complex, 'f' and 'zeta' arrays."""
     with open(path, encoding="utf-8") as fh:
         m = json.load(fh)
+    m.setdefault("points", m["responses"])                     # version 1
     m["shapes"] = np.array([np.array(q["shape_re"]) + 1j * np.array(q["shape_im"]) for q in m["modes"]]).T
     m["f"] = np.array([q["frequency_Hz"] for q in m["modes"]])
     m["zeta"] = np.array([q["damping_ratio"] for q in m["modes"]])
@@ -792,7 +884,7 @@ def _write_uff55(path: str, fit: Fit, resp: List[Dict], real_modes: bool, name: 
     one node and axis are averaged."""
     import pyuff
     use = [(o, r) for o, r in enumerate(resp) if r["direction"] in DIRECTION_CODE
-           and (r["units"] in _UNITS or r["sensor_type"].startswith("Accel"))]
+           and (is_motion(r) or r["sensor_type"].startswith("Accel"))]
     if os.path.exists(path):
         os.remove(path)
     if not use:
