@@ -775,6 +775,13 @@ and picked modes are kept, the shapes are scaled anew, and saved modes carry the
 hold until the app closes and the original files are never changed: use /Save relabelled FRFs…/ to keep
 them in a new UFF file (dataset 58).
 
+** Negative directions
+A sensor at 1-X measures the motion at 1+X with the opposite sign. The tab therefore multiplies motions and
+forces measured along a negative axis by -1: the FRF plots, the shapes and the saved modes are along the
+positive axes, and the lists show, for example, /A1 (1+X, measured -X)/. A sensor at 1-X and an input at
+1+X are a valid drive point. Strain, pressure and voltage keep their sign. /Labels/ and /Save relabelled
+FRFs/ keep the measured direction and the measured data.
+
 ** Steps
 1. Choose the run, the estimator (H1/H2/Hv) and the responses to use. By default the largest group of
    responses with the same units is ticked.

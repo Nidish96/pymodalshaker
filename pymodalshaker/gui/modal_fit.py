@@ -562,13 +562,13 @@ class ModalFitTab(QWidget):
             cur = combo.currentIndex()
             combo.blockSignals(True)
             combo.clear()
-            combo.addItems([f"{r['name']} ({modal.dof(r)})" for r in rows])
+            combo.addItems([modal.label(r) for r in rows])
             combo.setCurrentIndex(cur if 0 <= cur < len(rows) else 0)
             combo.blockSignals(False)
 
     @staticmethod
     def _resp_text(r: Dict) -> str:
-        return f"{r['name']} ({modal.dof(r)})  [{r['units']}]"
+        return f"{modal.label(r)}  [{r['units']}]"
 
     def _edit_labels(self):
         if self.data is None:
@@ -963,7 +963,7 @@ class ModalFitTab(QWidget):
         self.bars.setOpts(x=x, height=phi, width=0.6)
         self.p_shape.setXRange(-0.6, phi.size - 0.4, padding=0)
         every = max(1, int(np.ceil(phi.size / 9)))
-        self.p_shape.getAxis("bottom").setTicks([[(int(i), modal.dof(self.resp[i])) for i in x[::every]]])
+        self.p_shape.getAxis("bottom").setTicks([[(int(i), modal.dof(modal.aligned(self.resp[i]))) for i in x[::every]]])
 
     # ------------------------------------------------------------------ drawing
     def _mif_kind(self) -> str:
@@ -1021,7 +1021,9 @@ class ModalFitTab(QWidget):
         if self.data is None or self.resp_sel.currentIndex() < 0:
             return
         o, i, f = self.resp_sel.currentIndex(), max(0, self.ref_sel.currentIndex()), self.data.freqs
-        H = self.data.H[self.est.currentText()][o, i]
+        r, q = self.data.responses[o], self.data.references[i]
+        sg = modal.sign(r) * modal.sign(q)                  # as if both were along the positive axes
+        H = sg * self.data.H[self.est.currentText()][o, i]
         self.c_mag.setData(f, np.abs(H) + 1e-30)
         self.c_ph.setData(f, np.degrees(np.angle(H)))
         for c in (self.c_mag, self.c_ph):
@@ -1029,11 +1031,10 @@ class ModalFitTab(QWidget):
             c.setSymbolSize(4)
             c.setSymbolBrush(C.blue)
             c.setSymbolPen(None)
-        r, q = self.data.responses[o], self.data.references[i]
         self.p_mag.setLabel("left", f"|{self.est.currentText()}|  [{r['units']}/{q['units']}]")
         j = np.flatnonzero(self.idx == o)
         if self.fit is not None and j.size:
-            S = self.fit.synth[j[0], i]
+            S = sg * self.fit.synth[j[0], i]
             self.c_mag_s.setData(f, np.abs(S), connect="finite")
             self.c_ph_s.setData(f, np.degrees(np.angle(S)), connect="finite")
             self.quality.setText(f"Fit: <b>{100 * self.fit.quality[j[0], i]:.2f} %</b> this FRF · "

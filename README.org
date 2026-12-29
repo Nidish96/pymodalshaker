@@ -746,6 +746,8 @@ The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode sh
    FRF to several references; you can also drop the file on the tab or paste its path. Choose H1, H2 or Hv, and tick the responses to use.
    /Labels.../ changes names, node IDs and directions (type, paste a column, or number them in one go) and can
    save the relabelled FRFs as a new UFF file; the original files are never changed.
+   Motions and forces measured along a negative axis are multiplied by -1, so 1-X and 1+X are the same
+   point: plots, shapes and saved modes are along the positive axes.
 2. *Band*: switch between the indicator functions *CMIF*, *QMIF*, *MMIF* and *NMIF*, and drag the two
    vertical lines (or type the limits). Drag elsewhere to pan, use the wheel to zoom.
    For closely spaced modes, /Shift+drag/ zooms to a range and /Zoom: Mode/ (or a double-click in the

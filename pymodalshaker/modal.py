@@ -104,6 +104,26 @@ def dof(r: Dict) -> str:
     return f"{r['node']}{r['direction']}"
 
 
+def sign(r: Dict) -> int:
+    """-1 for a motion or force measured along a negative axis (1-X is -(1+X)), else 1. Strain, pressure,
+    voltage etc. do not change sign with the direction."""
+    vector = (r["units"] in _UNITS or r["units"] in _FORCE or not r["units"] or "derivative" in r
+              or r["sensor_type"].startswith(("Accel", "Force")))
+    return -1 if vector and r["direction"].startswith("-") else 1
+
+
+def aligned(r: Dict) -> Dict:
+    """The channel as reported in the results: along the positive axis."""
+    if sign(r) > 0:
+        return dict(r)
+    return dict(r, direction="+" + r["direction"][1:], measured_direction=r["direction"])
+
+
+def label(r: Dict) -> str:
+    a = aligned(r)
+    return f"{r['name']} ({dof(a)}{', measured ' + r['direction'] if 'measured_direction' in a else ''})"
+
+
 def _finish(H: Dict[str, np.ndarray], f: np.ndarray):
     """Ascending, unique, positive frequencies where every estimator is finite."""
     f, i = np.unique(np.asarray(f, float), return_index=True)
@@ -637,22 +657,24 @@ def refine_poles(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L
 
 def _scale(A, L, p, real_modes, responses, references):
     """Mass-normalised shapes in SI units (φ in 1/√kg) through a drive point (response and reference at
-    the same node and axis); without a usable one, the largest component becomes 1."""
+    the same node and axis); without a usable one, the largest component becomes 1. The shapes are along
+    the positive axes: channels measured along a negative one are multiplied by -1."""
     fr = np.array([_UNITS.get(r["units"], (0, 1.0))[1] for r in responses])
     fi = np.array([_FORCE.get(r["units"], 1.0) for r in references])
+    fr = fr * [sign(r) for r in responses]
+    fi = fi * [sign(r) for r in references]
     A, Lsi = A * fr[:, None], L / fi
-    dps = [(o, i, 1 if r["direction"] == q["direction"] else -1)
-           for o, r in enumerate(responses) for i, q in enumerate(references)
+    dps = [(o, i) for o, r in enumerate(responses) for i, q in enumerate(references)
            if r["units"] in _UNITS and q["units"] in _FORCE and r["direction"] and q["direction"]
            and r["node"] == q["node"] and r["direction"][1:] == q["direction"][1:]]
     out, scaled = np.zeros_like(A), np.zeros(p.size, bool)
     for r in range(p.size):
         # φ_o φ_i: real modes A L; complex modes 2jω_d A L (equal for proportional damping)
         g = 1.0 if real_modes else 2j * p[r].imag
-        v = [(sg * g * A[o, r] * Lsi[r, i], o, sg) for o, i, sg in dps]
+        v = [(g * A[o, r] * Lsi[r, i], o) for o, i in dps]
         v = max(v, key=lambda x: x[0].real, default=None)
         if v is not None and v[0].real > 0 and v[0].real > abs(v[0].imag) and A[v[1], r] != 0:
-            out[:, r] = A[:, r] * v[2] * np.sqrt(v[0]) / A[v[1], r]
+            out[:, r] = A[:, r] * np.sqrt(v[0]) / A[v[1], r]
             scaled[r] = True
         else:
             out[:, r] = A[:, r] / (A[np.argmax(np.abs(A[:, r])), r] or 1.0)
@@ -673,15 +695,16 @@ def save_model(path: str, data: FRFData, resp_idx: Sequence[int], estimator: str
     import datetime as _dt
     from . import __version__
     stem = os.path.splitext(path)[0]
-    resp = [data.responses[i] for i in resp_idx]
+    resp = [aligned(data.responses[i]) for i in resp_idx]
     model = {
         "format": "pymodalshaker modal model", "version": 1, "app_version": __version__,
         "created": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "source": {"name": data.name, "folder": data.folder, "frfs": data.source, "estimator": estimator},
         "settings": settings, "fit_quality": fit.total, "fitted_bands_Hz": fit.bands,
         "scaling": "mass_normalized: shape in SI units, 1/sqrt(kg) for motion responses; otherwise the largest "
-                   "component is 1. Complex shapes satisfy phi_o*phi_i = 2j*w_d*residue.",
-        "responses": resp, "references": data.references,
+                   "component is 1. Complex shapes satisfy phi_o*phi_i = 2j*w_d*residue. Channels with a measured_direction were "
+                   "measured along that negative axis and are given here along the positive one.",
+        "responses": resp, "references": [aligned(r) for r in data.references],
         "modes": [{"frequency_Hz": float(fit.f[r]), "damping_ratio": float(fit.zeta[r]), "mpc": float(fit.mpc[r]),
                    "mass_normalized": bool(fit.scaled[r]), "method": q["method"], "order": int(q["order"]),
                    "refined": bool(q.get("refined")),
@@ -716,7 +739,8 @@ def load_model(path: str) -> Dict:
 
 
 def _write_uff55(path: str, fit: Fit, resp: List[Dict], real_modes: bool, name: str) -> bool:
-    """Mode shapes of the motion responses, X/Y/Z per node in the global directions."""
+    """Mode shapes of the motion responses, X/Y/Z per node in the global directions; several responses at
+    one node and axis are averaged."""
     import pyuff
     use = [(o, r) for o, r in enumerate(resp) if r["direction"] in DIRECTION_CODE
            and (r["units"] in _UNITS or r["sensor_type"].startswith("Accel"))]
@@ -727,10 +751,13 @@ def _write_uff55(path: str, fit: Fit, resp: List[Dict], real_modes: bool, name: 
     nodes = sorted({r["node"] for _, r in use})
     sets = []
     for k in range(fit.f.size):
-        v = np.zeros((3, len(nodes)), complex)
+        v, count = np.zeros((3, len(nodes)), complex), np.zeros((3, len(nodes)))
         for o, r in use:
             c = DIRECTION_CODE[r["direction"]]
-            v[abs(c) - 1, nodes.index(r["node"])] = np.sign(c) * fit.shapes[o, k]
+            at = abs(c) - 1, nodes.index(r["node"])
+            v[at] += np.sign(c) * fit.shapes[o, k]
+            count[at] += 1
+        v /= np.maximum(count, 1)
         wn, z = 2 * np.pi * fit.f[k], fit.zeta[k]
         d = dict(type=55, id1=f"Mode {k + 1}: {fit.f[k]:.4f} Hz, {100 * z:.4f} % damping", id2=name[:80],
                  id3="pymodalshaker modal fit", id4="", id5="", model_type=1, data_ch=2, spec_data_type=8,

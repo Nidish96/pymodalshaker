@@ -34,6 +34,9 @@ class LabelDialog(QDialog):
         self.table = t = QTableWidget(len(self.rows), 5)
         t.setHorizontalHeaderLabels(["", "Name", "Node", "Direction", "Units"])
         t.verticalHeader().hide()
+        t.horizontalHeaderItem(DIR).setToolTip(
+            "Direction as measured. 1-X is taken as 1+X with the opposite sign: results are along the positive axes.\n"
+            "Strain, pressure and voltage keep their sign.")
         t.setSelectionBehavior(QAbstractItemView.SelectItems)
         t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         t.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -134,12 +137,12 @@ class LabelDialog(QDialog):
         if bad:
             self.note.setText(f"<span style='color:{C.red}'>Row {bad[0]}: the node ID must be a whole number.</span>")
             return
-        resp, refs = self.labels()
+        resp, refs = ([modal.aligned(r) for r in x] for x in self.labels())
         twice = [k for k, n in Counter((modal.dof(r), r["units"]) for r in resp).items() if n > 1]
         drive = [modal.dof(q) for q in refs if any(
-            q["node"] == r["node"] and q["direction"][1:] == r["direction"][1:] and q["direction"] for r in resp)]
+            q["node"] == r["node"] and q["direction"] == r["direction"] and q["direction"] for r in resp)]
         if twice:
-            txt = f"<span style='color:{C.orange}'>Several responses are labelled {twice[0][0]}.</span>"
+            txt = f"<span style='color:{C.orange}'>Several responses measure {twice[0][0]}.</span>"
         elif drive:
             txt = f"Drive point: {', '.join(drive)} (mode shapes can be mass-normalised)."
         else:
