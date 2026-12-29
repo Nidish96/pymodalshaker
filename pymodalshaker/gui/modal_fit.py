@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
 from .. import modal
 from ..results import detect_suite, find_runs, scan_run
 from .colors import SOLID, C
+from .modal_labels import LabelDialog
 from .plots import export_dialog
 
 AXIS_W, RIGHT_W = 66, 46              # equal axis widths keep the x axes of all plots aligned
@@ -71,7 +72,7 @@ class _RangeZoomBox(pg.ViewBox):
 
 
 def _same(a: Dict, b: Dict) -> bool:
-    return a["method"] == b["method"] and a["order"] == b["order"] and abs(a["f"] - b["f"]) < 1e-9 * b["f"]
+    return a["method"] == b["method"] and a["order"] == b["order"] and abs(a["f_pole"] - b["f_pole"]) < 1e-9 * b["f_pole"]
 
 
 class ModalFitTab(QWidget):
@@ -79,8 +80,9 @@ class ModalFitTab(QWidget):
         super().__init__(parent)
         self.data: Optional[modal.FRFData] = None
         self.poles: Optional[modal.Poles] = None
-        self.picks: List[Dict] = []             # f, zeta, L, order, method, band; sorted by f
+        self.picks: List[Dict] = []             # f, zeta, L, order, method, band, f_pole; sorted by f
         self.fit: Optional[modal.Fit] = None
+        self._labels: Dict[str, tuple] = {}     # edited (responses, references) of these data sets
         self._stash: Dict[str, List[Dict]] = {}  # picks of the data sets opened in this session
         self._key = ""
         self._pending = ""                      # folder to open when the tab is shown next
@@ -136,6 +138,10 @@ class ModalFitTab(QWidget):
         h.addWidget(self.run_sel, 1)
         h.addWidget(self.est)
         h.addWidget(self.resp_btn)
+        self.b_labels = QPushButton("Labels…")
+        self.b_labels.setToolTip("Change names, node IDs and directions of the responses and references")
+        self.b_labels.clicked.connect(self._edit_labels)
+        h.addWidget(self.b_labels)
         return h
 
     def _spin(self, lo, hi, val, step=1.0, dec=None, suffix="", tip="", slot=None):
@@ -168,12 +174,13 @@ class ModalFitTab(QWidget):
                                self._band_from_spins)
         self.method = QComboBox()
         self.method.addItems(list(modal.METHODS))
-        self.method.setToolTip("Polyreference LSCF: clean diagrams, the usual first choice; damping tends low when the "
-                               "FRFs are noisy.\nRFP: one common denominator for all FRFs; more scattered diagrams, "
-                               "often better damping values.")
-        self.max_order = self._spin(2, 200, 40, 2, tip="Highest polynomial order. An order n describes up to n/2 modes "
-                                    "(LSCF: per reference).", slot=self._refit)
-        self.step = self._spin(1, 20, 2, 1, tip="Increment of the polynomial order", slot=self._refit)
+        self.method.setToolTip("<br>".join(f"<b>{n}</b>: {modal.METHOD_TIPS[k]}" for n, k in modal.METHODS.items())
+                               + "<br>If two methods agree on a mode, it is most likely real.")
+        for i, k in enumerate(modal.METHODS.values()):
+            self.method.setItemData(i, modal.METHOD_TIPS[k], Qt.ToolTipRole)
+        self.max_order = self._spin(2, 200, 40, 2, tip="Highest model order. An order n describes up to n/2 modes "
+                                    "(PolyMAX and PTD: per reference).", slot=self._refit)
+        self.step = self._spin(1, 20, 2, 1, tip="Increment of the model order", slot=self._refit)
         self.f_tol = self._spin(0.01, 20, 1, 0.1, 2, " %", "Frequency change to the next lower order", self._refit)
         self.z_tol = self._spin(0.1, 100, 5, 1, 1, " %", "Damping change to the next lower order (relative)",
                                 self._refit)
@@ -222,7 +229,7 @@ class ModalFitTab(QWidget):
         self.table.setHorizontalHeaderLabels(["Mode", "f (Hz)", "ζ (%)", "MPC", "Order"])
         self.table.horizontalHeaderItem(3).setToolTip("Modal phase collinearity: 1 = all points move in or out of "
                                                       "phase; low values point to noise or a poor pole")
-        self.table.horizontalHeaderItem(4).setToolTip("Polynomial order the pole was picked at")
+        self.table.horizontalHeaderItem(4).setToolTip("Model order the pole was picked at; * = refined")
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(24)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -240,6 +247,11 @@ class ModalFitTab(QWidget):
         self.b_del.clicked.connect(self._remove_selected)
         self.b_clear = QPushButton("Clear")
         self.b_clear.clicked.connect(self._clear)
+        self.b_refine = QPushButton("Refine")
+        self.b_refine.setToolTip("Adjust frequency and damping of all picked modes together so that the synthesized FRFs "
+                                 "match the measured ones best (nonlinear least squares).\nImproves the damping of noisy "
+                                 "data. Pick every visible mode in the band first; click again to undo.")
+        self.b_refine.clicked.connect(self._refine)
         self.b_save = QPushButton("💾 Save modes…")
         self.b_save.setToolTip("Save frequencies, damping and mode shapes as JSON, CSV and UFF 55")
         self.b_save.clicked.connect(self._save)
@@ -264,7 +276,8 @@ class ModalFitTab(QWidget):
         v.setContentsMargins(0, 0, 4, 0)
         v.addLayout(form)
         v.addWidget(self.table, 1)
-        v.addLayout(self._row(self.b_del, self.b_clear, self.b_save))
+        v.addLayout(self._row(self.b_refine, self.b_del, self.b_clear))
+        v.addWidget(self.b_save)
         v.addWidget(self.hint)
         v.addWidget(self.p_shape)
         w.setMinimumWidth(300)
@@ -406,7 +419,7 @@ class ModalFitTab(QWidget):
         v.addLayout(h1)
         v.addWidget(self.plots, 1)
         self._ready_widgets = [self.region, *self.mif_group.buttons(), b_band, b_full, exp, prev, nxt, self.stab,
-                               self.f_lo, self.f_hi, self.est, self.resp_btn, self.resp_sel, self.ref_sel]
+                               self.f_lo, self.f_hi, self.est, self.resp_btn, self.b_labels, self.resp_sel, self.ref_sel]
         return w
 
     @staticmethod
@@ -521,12 +534,10 @@ class ModalFitTab(QWidget):
         self.est.addItems(list(data.H))
         self.est.setCurrentText(cur)
         self.est.blockSignals(False)
+        if key in self._labels:
+            data.responses, data.references = self._labels[key]
         self._fill_responses()
-        for combo, rows in ((self.resp_sel, data.responses), (self.ref_sel, data.references)):
-            combo.blockSignals(True)
-            combo.clear()
-            combo.addItems([f"{r['name']} ({modal.dof(r)})" for r in rows])
-            combo.blockSignals(False)
+        self._fill_dofs()
         multi = len(data.references) > 1
         self.ref_sel.setVisible(multi)
         self.ref_label.setVisible(multi)
@@ -546,13 +557,44 @@ class ModalFitTab(QWidget):
         self._data_changed()
         self._zoom_band()
 
+    def _fill_dofs(self):
+        for combo, rows in ((self.resp_sel, self.data.responses), (self.ref_sel, self.data.references)):
+            cur = combo.currentIndex()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems([f"{r['name']} ({modal.dof(r)})" for r in rows])
+            combo.setCurrentIndex(cur if 0 <= cur < len(rows) else 0)
+            combo.blockSignals(False)
+
+    @staticmethod
+    def _resp_text(r: Dict) -> str:
+        return f"{r['name']} ({modal.dof(r)})  [{r['units']}]"
+
+    def _edit_labels(self):
+        if self.data is None:
+            return
+        dlg = LabelDialog(self, self.data, self.est.currentText())
+        if dlg.exec():
+            self.set_labels(*dlg.labels())
+
+    def set_labels(self, responses: List[Dict], references: List[Dict]):
+        """New names, nodes and directions. Poles, picks and the band stay; the shapes are scaled anew,
+        because the drive point can change."""
+        self.data.responses, self.data.references = responses, references
+        self._labels[self._key] = (responses, references)
+        for a, r in zip(self._resp_actions(), responses):
+            a.setText(self._resp_text(r))
+        self.resp = [responses[i] for i in self.idx]
+        self._fill_dofs()
+        self._update_fit()
+
     def _fill_responses(self):
         """Checkable list; by default the largest group of responses with the same units."""
         self.resp_menu.clear()
         units = [r["units"] for r in self.data.responses]
         main = max(dict.fromkeys(units), key=units.count)
         for r in self.data.responses:
-            a = QAction(f"{r['name']} ({modal.dof(r)})  [{r['units']}]", self.resp_menu, checkable=True)
+            a = QAction(self._resp_text(r), self.resp_menu, checkable=True)
             a.setChecked(r["units"] == main)
             a.toggled.connect(self._responses_toggled)
             self.resp_menu.addAction(a)
@@ -778,9 +820,11 @@ class ModalFitTab(QWidget):
             self._remove(hit[1])
             return
         p, i = self.poles, hit[1]
-        q = {"f": float(p.f[i]), "zeta": float(p.zeta[i]), "L": p.L[i].copy(), "order": int(p.order[i]),
+        q = {"f": float(p.f[i]), "f_pole": float(p.f[i]), "zeta": float(p.zeta[i]), "L": p.L[i].copy(), "order": int(p.order[i]),
              "method": self.poles_method, "band": self.band()}
-        if any(_same(q, x) for x in self.picks):
+        twin = next((k for k, x in enumerate(self.picks) if _same(q, x)), None)
+        if twin is not None:                                # the original pole of a refined mode
+            self._remove(twin)
             return
         self.picks.append(q)
         self.picks.sort(key=lambda x: x["f"])
@@ -795,6 +839,33 @@ class ModalFitTab(QWidget):
         r = self.table.currentRow()
         if 0 <= r < len(self.picks):
             self._remove(r)
+
+    def _refine(self):
+        if self.fit is None:
+            return
+        if all(q.get("refined") for q in self.picks):       # undo
+            for q in self.picks:
+                q["f"], q["zeta"] = q.pop("refined")
+            self.picks.sort(key=lambda x: x["f"])
+            self._picks_changed(select=self.table.currentRow())
+            return
+        QGuiApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            q = self.picks
+            f, z = modal.refine_poles(self.data.freqs, self.Hb, self.deriv, [x["f"] for x in q], [x["zeta"] for x in q],
+                                      [x["L"] for x in q], [x["band"] for x in q], self.shape_type.currentIndex() == 1,
+                                      self.res_lo.isChecked(), self.res_hi.isChecked())
+        except Exception as e:
+            self.hint.setText(f"<span style='color:{C.red}'>Refinement failed: {e}</span>")
+            self.hint.setVisible(True)
+            return
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+        for x, fx, zx in zip(q, f, z):
+            x.setdefault("refined", (x["f"], x["zeta"]))    # the values before, for undo
+            x["f"], x["zeta"] = float(fx), float(zx)
+        q.sort(key=lambda x: x["f"])
+        self._picks_changed(select=self.table.currentRow())
 
     def _clear(self):
         self.picks.clear()
@@ -840,7 +911,7 @@ class ModalFitTab(QWidget):
         for r, q in enumerate(self.picks):
             m = self.fit.mpc[r] if self.fit is not None else float("nan")
             for c, txt in enumerate((f"{r + 1}", f"{q['f']:.3f}", f"{100 * q['zeta']:.3f}", f"{m:.3f}",
-                                     f"{q['order']}")):
+                                     f"{q['order']}" + ("*" if q.get("refined") else ""))):
                 it = QTableWidgetItem(txt)
                 it.setTextAlignment(Qt.AlignCenter)
                 t.setItem(r, c, it)
@@ -849,8 +920,10 @@ class ModalFitTab(QWidget):
         if n:
             t.selectRow(cur)
         t.blockSignals(False)
-        for b in (self.b_del, self.b_clear, self.b_save, self.b_mode):
+        for b in (self.b_del, self.b_clear, self.b_mode):
             b.setEnabled(n > 0)
+        self.b_refine.setEnabled(self.fit is not None)
+        self.b_refine.setText("Unrefine" if n and all(q.get("refined") for q in self.picks) else "Refine")
         self.b_save.setEnabled(self.fit is not None)
         note = err or self._twins()
         if not note and self.fit is not None and not self.fit.scaled.all():

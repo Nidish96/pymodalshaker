@@ -41,7 +41,21 @@ MIFS = {"CMIF": "Complex MIF: singular values of the FRF matrix. Peaks mark mode
                 "Dips towards 0 mark modes.",
         "NMIF": "Normal MIF: in-phase over total response, summed over all FRFs. Dips towards 0 mark modes."}
 LOG_MIFS = ("CMIF", "QMIF")
-METHODS = {"Polyreference LSCF (PolyMAX)": "plscf", "Rational fraction polynomial (RFP)": "rfp"}
+METHODS = {"PolyMAX (polyreference LSCF)": "plscf",
+           "RFP (rational fraction polynomial)": "rfp",
+           "LSCE / PTD (time domain)": "ptd",
+           "ERA (time domain, state space)": "era",
+           "Subspace (frequency domain)": "fds"}
+METHOD_TIPS = {
+    "plscf": "Clean diagrams, the usual first choice. Damping tends low when the FRFs are noisy.",
+    "rfp": "One denominator common to all FRFs. Good damping, but more scattered diagrams, and weakly excited or "
+           "very close modes can be missed.",
+    "ptd": "Linear prediction of the impulse responses. Good for clean data and few modes; the most sensitive to "
+           "noise. Needs evenly spaced lines.",
+    "era": "State-space model of the impulse responses. Strong for weakly excited and close modes in noise. "
+           "Needs evenly spaced lines.",
+    "fds": "State-space model directly from the FRFs. As ERA, but works with any frequency spacing "
+           "(e.g. logarithmic stepped sine)."}
 UNSTABLE, FREQ_STABLE, STABLE = 0, 1, 2
 
 # unit -> (time derivatives of displacement, factor to SI)
@@ -186,6 +200,34 @@ def load_uff(path: str) -> FRFData:
                    df.size > 0 and not np.allclose(df, df[0], rtol=1e-3), None, note)
 
 
+def save_frfs(path: str, data: FRFData, estimator: str) -> None:
+    """Write the FRFs of one estimator with the current labels as UFF 58."""
+    import pyuff
+    from .config import ChannelConfig
+    from .export import _uff_dataset
+
+    def cfg(r):
+        return ChannelConfig(name=r["name"], node=int(r["node"]), direction=r["direction"] or "+Z", units=r["units"],
+                             sensor_type=r["sensor_type"])
+    spec = {d: code for code, d in _SPEC_DERIV.items()}
+    sets = []
+    for o, r in enumerate(data.responses):
+        for i, q in enumerate(data.references):
+            s = _uff_dataset(4, data.H[estimator][o, i], data.freqs, cfg(r), cfg(q),
+                             f"{estimator} {r['name']} {dof(r)} / {q['name']} {dof(q)}", data.name, "", False,
+                             len(sets) + 1)
+            for side, x in (("rsp", r), ("ref", q)):
+                if not x["direction"]:
+                    s[f"{side}_dir"] = 0
+            d = _UNITS[r["units"]][0] if r["units"] in _UNITS else r.get("derivative")
+            if d is not None:
+                s["ordinate_spec_data_type"] = spec[d]
+            sets.append(s)
+    if os.path.exists(path):
+        os.remove(path)
+    pyuff.UFF(path).write_sets(sets, mode="overwrite")
+
+
 def balance(H: np.ndarray, units: Sequence[str]) -> np.ndarray:
     """With responses in different units, scale each unit group to unit RMS, so that none dominates the
     indicator functions and the pole fit only because of its units. One unit: H unchanged."""
@@ -320,6 +362,89 @@ def _rfp(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
         yield p[(p.imag > 0) & (p.real < 0)], None
 
 
+def _impulse(H: np.ndarray, w: np.ndarray):
+    """Impulse responses (n, n_resp, n_ref) of the band, shifted so that it starts at 0 Hz, and the time
+    step. The first samples (the residuals of modes outside the band) and the second half are dropped."""
+    dw = np.diff(w)
+    if not np.allclose(dw, dw.mean(), rtol=1e-3):
+        raise ValueError("This method needs evenly spaced frequency lines. Use PolyMAX, RFP or the frequency-domain "
+                         "subspace method for these data.")
+    h = np.moveaxis(np.fft.irfft(H, axis=-1), -1, 0)
+    return h[2:len(h) // 2], np.pi / (w[-1] - w[0])
+
+
+def _ptd(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
+    """Polyreference time domain; with one reference: least-squares complex exponential (LSCE).
+    Linear prediction Σ_k h[n+k] W_k = 0 of the impulse responses. Yields (poles, L) per order."""
+    h, T = _impulse(H, w)
+    ni, P = H.shape[1], int(orders[-1])
+    n_eq = len(h) - P
+    if n_eq * H.shape[0] < P * ni:
+        raise ValueError("Too few frequency lines for this order: widen the band or lower the maximum order.")
+    M = np.zeros(((P + 1) * ni,) * 2)
+    for o in range(H.shape[0]):
+        x = np.lib.stride_tricks.sliding_window_view(h[:, o], P + 1, axis=0)      # (n_eq, ni, P+1)
+        x = np.moveaxis(x, 1, 2).reshape(n_eq, -1)
+        M += x.T @ x
+    for n in orders:
+        n = int(n)
+        C = np.zeros((n * ni, n * ni))
+        C[:-ni, ni:] = np.eye((n - 1) * ni)
+        C[-ni:] = -_solve_monic(M, n, ni).T
+        z, V = np.linalg.eig(C)
+        s = np.log(z + 1e-300) / T
+        keep = (s.imag > 0) & (s.real < 0)
+        yield s[keep] + 1j * w[0], V[:ni, keep].T
+
+
+def _era(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
+    """Eigensystem realization: state-space model from the SVD of the block Hankel matrix of the impulse
+    responses; the order is the number of states. Yields (poles, L) per order."""
+    h, T = _impulse(H, w)
+    no, ni = H.shape[:2]
+    P = int(orders[-1])
+    rows = min(max(int(np.ceil(4 * P / no)), 20), len(h) // 2)
+    cols = min(len(h) - rows, 1500 // ni)
+    if min(rows * no, cols * ni) < P:
+        raise ValueError("Too few frequency lines for this order: widen the band or lower the maximum order.")
+    i = np.arange(rows)[:, None] + np.arange(cols)
+    hankel = lambda k: h[i + k].transpose(0, 2, 1, 3).reshape(rows * no, cols * ni)
+    U, s, Vt = np.linalg.svd(hankel(0), full_matrices=False)
+    q = np.sqrt(s[:P] + 1e-300)
+    A = (U[:, :P] / q).T @ hankel(1) @ (Vt[:P].T / q)               # leading blocks: the lower orders
+    B = q[:, None] * Vt[:P, :ni]
+    for n in orders:
+        z, V = np.linalg.eig(A[:n, :n])
+        p = np.log(z + 1e-300) / T
+        keep = (p.imag > 0) & (p.real < 0)
+        yield p[keep] + 1j * w[0], np.linalg.lstsq(V, B[:n].astype(complex), rcond=None)[0][keep]
+
+
+def _fds(H: np.ndarray, w: np.ndarray, orders: np.ndarray):
+    """Frequency-domain subspace identification (after McKelvey et al., 1996): state-space model from the
+    FRFs themselves, for any frequency spacing; the order is the number of states. Yields (poles, None)."""
+    no, ni, nf = H.shape
+    P = int(orders[-1])
+    T = np.pi / (w[-1] - w[0])
+    r = max(int(np.ceil(1.5 * P / no)) + 1, 8)
+    if nf * ni < r * (no + ni):
+        raise ValueError("Too few frequency lines for this order: widen the band or lower the maximum order.")
+    z = np.exp(1j * np.outer(np.arange(r), (w - w[0]) * T))          # (r, nf)
+    G = (z[:, None, None, :] * H).reshape(r * no, ni * nf)
+    W = (z[:, None, None, :] * np.eye(ni)[:, :, None]).reshape(r * ni, ni * nf)
+    G, W = np.hstack([G.real, G.imag]), np.hstack([W.real, W.imag])
+    R = np.linalg.qr(np.vstack([W, G]).T, mode="r").T                # LQ: remove what the input explains
+    U = np.linalg.svd(R[r * ni:, r * ni:], full_matrices=False)[0]
+    for n in orders:
+        O = U[:, :n]
+        lam = np.linalg.eigvals(np.linalg.lstsq(O[:-no], O[no:], rcond=None)[0])
+        p = np.log(lam.astype(complex) + 1e-300) / T
+        yield p[(p.imag > 0) & (p.real < 0)] + 1j * w[0], None
+
+
+_SOLVERS = {"plscf": _plscf, "rfp": _rfp, "ptd": _ptd, "era": _era, "fds": _fds}
+
+
 def stabilization(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, band: Tuple[float, float], max_order: int,
                   step: int, method: str = "plscf", f_tol: float = 0.01, z_tol: float = 0.05,
                   mac_min: float = 0.95) -> Poles:
@@ -340,7 +465,7 @@ def stabilization(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, band: Tup
     ni = H.shape[1]
     out = {k: [] for k in ("order", "f", "zeta", "L", "status")}
     last = None
-    for n, (p, L) in zip(orders, (_plscf if method == "plscf" else _rfp)(H, w, orders)):
+    for n, (p, L) in zip(orders, _SOLVERS[method](H, w, orders)):
         f = np.abs(p) / (2 * np.pi)
         keep = (f >= band[0]) & (f <= band[1])
         p, f = p[keep], f[keep]
@@ -473,6 +598,43 @@ def fit_modes(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L, b
     return Fit(f, zeta, shapes, scaled, mpc(A), synth, 1 - err / ref, float(1 - np.mean(err / ref)), merged)
 
 
+def refine_poles(freqs: np.ndarray, H: np.ndarray, deriv: np.ndarray, f, zeta, L, bands, real_modes: bool = False,
+                 lower: bool = True, upper: bool = True):
+    """Nonlinear least squares: adjust f and ζ of all chosen poles together so that the synthesized FRFs
+    match the measured ones best; the shapes and residuals are re-solved in every step (variable
+    projection), the participation is kept. Returns (f, zeta)."""
+    from scipy.optimize import least_squares
+    f, zeta = np.array(f, float), np.array(zeta, float)
+    L = np.asarray(L, complex).reshape(f.size, H.shape[1])
+    if real_modes:
+        L = real_participation(L).astype(complex)
+    for lo, hi in merge_bands(bands):
+        sel = (freqs >= lo) & (freqs <= hi)
+        m = np.flatnonzero([lo <= b[0] and b[1] <= hi for b in bands])
+        w, f0, z0 = 2 * np.pi * freqs[sel], f[m], zeta[m]
+        groups = []
+        for d in np.unique(deriv):
+            B = np.moveaxis(H[deriv == d][..., sel], 0, -1).reshape(H.shape[1] * w.size, -1)
+            groups.append((int(d), B))
+        size = np.sqrt(sum(np.sum(np.abs(B) ** 2) for _, B in groups)) or 1.0
+
+        def unpack(x):                                  # f in half-bandwidths, ζ logarithmic
+            return f0 * (1 + z0 * x[:m.size]), z0 * np.exp(x[m.size:])
+
+        def residual(x):
+            fx, zx = unpack(x)
+            p = 2 * np.pi * fx * (-zx + 1j * np.sqrt(1 - zx ** 2))
+            out = []
+            for d, B in groups:
+                K = _kernel(w, p, L[m], d, real_modes, lower, upper).reshape(B.shape[0], -1)
+                e = (K @ _lstsq(K, B) - B).ravel() / size
+                out += [e.real, e.imag]
+            return np.concatenate(out)
+        res = least_squares(residual, np.zeros(2 * m.size), bounds=(-3, 3), max_nfev=25, xtol=1e-7, ftol=1e-9)
+        f[m], zeta[m] = unpack(res.x)
+    return f, zeta
+
+
 def _scale(A, L, p, real_modes, responses, references):
     """Mass-normalised shapes in SI units (φ in 1/√kg) through a drive point (response and reference at
     the same node and axis); without a usable one, the largest component becomes 1."""
@@ -522,6 +684,7 @@ def save_model(path: str, data: FRFData, resp_idx: Sequence[int], estimator: str
         "responses": resp, "references": data.references,
         "modes": [{"frequency_Hz": float(fit.f[r]), "damping_ratio": float(fit.zeta[r]), "mpc": float(fit.mpc[r]),
                    "mass_normalized": bool(fit.scaled[r]), "method": q["method"], "order": int(q["order"]),
+                   "refined": bool(q.get("refined")),
                    "band_Hz": list(q["band"]), "shape_re": fit.shapes[:, r].real.tolist(),
                    "shape_im": fit.shapes[:, r].imag.tolist()} for r, q in enumerate(poles)]}
     files = [stem + ".json", stem + ".csv"]

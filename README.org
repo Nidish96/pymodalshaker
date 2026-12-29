@@ -744,21 +744,31 @@ The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode sh
 1. *Data*: scan a folder and choose a run. Only random and stepped-sine runs are listed, because the
    other suites have no FRFs. /UFF file.../ opens the FRFs (dataset 58) of any UFF file, from a single
    FRF to several references; you can also drop the file on the tab or paste its path. Choose H1, H2 or Hv, and tick the responses to use.
+   /Labels.../ changes names, node IDs and directions (type, paste a column, or number them in one go) and can
+   save the relabelled FRFs as a new UFF file; the original files are never changed.
 2. *Band*: switch between the indicator functions *CMIF*, *QMIF*, *MMIF* and *NMIF*, and drag the two
    vertical lines (or type the limits). Drag elsewhere to pan, use the wheel to zoom.
    For closely spaced modes, /Shift+drag/ zooms to a range and /Zoom: Mode/ (or a double-click in the
    table) zooms to the selected mode; only the view changes, not the band. /Zoom: Band/ goes back.
-3. *Fit*: choose the method, the maximum polynomial order and its step, and switch on
+3. *Fit*: choose the method, the maximum model order and its step, and switch on
    /Stabilization diagram/. It appears on the same plot (right axis: model order) and then follows every
    change of the band and the settings.
-   - /Polyreference LSCF (PolyMAX)/: clean diagrams; damping tends low when the FRFs are noisy.
-   - /Rational fraction polynomial (RFP)/: more scattered diagrams, often better damping.
+   - /PolyMAX (polyreference LSCF)/: clean diagrams, the usual first choice; damping tends low when the
+     FRFs are noisy.
+   - /RFP (rational fraction polynomial)/: good damping, but more scattered diagrams; can miss weakly
+     excited or very close modes.
+   - /LSCE / PTD (time domain)/: for clean data and few modes; the most sensitive to noise.
+   - /ERA (time domain, state space)/: strong for weakly excited and close modes in noise.
+   - /Subspace (frequency domain)/: similar to ERA, but also for unevenly spaced lines (e.g. logarithmic
+     stepped sine), which LSCE/PTD and ERA cannot use.
    - A pole is *stable* (green circle) if its frequency and damping changed by less than the limits
      since the next lower order, and *frequency stable* (triangle) if only the frequency did.
 4. *Pick poles*: click a pole to pick it, click it again to remove it. After every click the synthesized
    FRFs are drawn over the measured ones, and the table shows f, ζ and the modal phase collinearity
    (MPC). Picked modes are kept when you move the band, so a wide range can be fitted band by band:
    modes inside the current band are fitted over it, the others over the band they were picked in.
+   /Refine/ then adjusts f and ζ of all picked modes together to match the measured FRFs best (nonlinear
+   least squares); pick every visible mode in the band first. /Unrefine/ goes back.
 5. *Shapes*: complex or real (normal) modes, with residual terms for the modes below and above the
    band. The bars show the shape of the selected mode.
 6. *Save modes...* writes =<name>.json= (everything), =.csv= (one row per mode and response) and =.uff=
@@ -768,6 +778,7 @@ The /Modal Fitting/ tab extracts natural frequencies, damping ratios and mode sh
 
 The indicator functions, the LSCF pole solver and the shape fit follow the algorithms of
 [[https://github.com/sandialabs/sdynpy][SDynPy]] (Sandia National Laboratories, GPL v3), rewritten for this app; SDynPy itself is not needed.
+RFP, LSCE/PTD, ERA, the subspace method and the refinement are independent implementations of the published methods.
 
 * Project layout
 #+begin_example
@@ -794,7 +805,8 @@ pymodalshaker/
 
 * Changelog
 ** Unreleased
-Modal Fitting tab: indicator functions, stabilization diagram, mode shapes with synthesized FRFs.
+Modal Fitting tab: indicator functions, stabilization diagram, mode shapes with synthesized FRFs,
+five pole solvers, nonlinear refinement, relabelling of node IDs.
 
 ** 0.1.0b1 (4 November 2026) --- first beta
 First public release: random, stepped-sine, harmonic and phase-quadrature suites; Data Viewer with

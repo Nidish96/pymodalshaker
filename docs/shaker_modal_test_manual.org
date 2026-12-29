@@ -767,6 +767,14 @@ opens the FRFs (dataset 58) of any UFF file, from a single FRF to several refere
 the file on the tab or paste its path. If the file does not say whether the responses are acceleration,
 velocity or displacement, the tab asks you to set /FRF type/.
 
+** Labels
+*Labels…* changes the names, node IDs and directions of the responses and references. Type them, paste a
+column of node IDs (Ctrl+V), or number the selected responses (or all) from a first node with a step;
+references at a renumbered node follow it. The dialog shows which references have a drive point. The poles
+and picked modes are kept, the shapes are scaled anew, and saved modes carry the new labels. The labels
+hold until the app closes and the original files are never changed: use /Save relabelled FRFs…/ to keep
+them in a new UFF file (dataset 58).
+
 ** Steps
 1. Choose the run, the estimator (H1/H2/Hv) and the responses to use. By default the largest group of
    responses with the same units is ticked.
@@ -779,17 +787,29 @@ velocity or displacement, the tab asks you to set /FRF type/.
    drawn on the same plot (right axis: model order) and follows every change of band and settings.
 5. Click a pole to pick it; click it again to remove it (or use /Remove/). The synthesized FRFs, the fit
    quality and the table (f, ζ, modal phase collinearity MPC) are updated after every click.
-6. *Save modes…* writes the result.
+6. If needed, *Refine* adjusts the frequency and damping of all picked modes together, so that the
+   synthesized FRFs match the measured ones best (nonlinear least squares). Pick every visible mode in the
+   band first, because a missing mode distorts its neighbours. Refined modes carry a * in the /Order/
+   column; *Unrefine* goes back.
+7. *Save modes…* writes the result.
 
 Picked modes are kept when the band moves, so a wide range can be fitted band by band. Modes inside the
 current band are fitted over it, the others over the band they were picked in; overlapping bands are
 merged, and separate bands are fitted independently.
 
 ** Methods
-- *Polyreference LSCF (PolyMAX)*: clean diagrams and the usual first choice. Its damping tends low when
+No method is best for all data. If two of them agree on a mode, it is most likely real.
+- *PolyMAX (polyreference LSCF)*: clean diagrams and the usual first choice. Its damping tends low when
   the FRFs are noisy.
-- *Rational fraction polynomial (RFP)*: a denominator common to all FRFs. The diagram is more scattered;
-  the damping is often better.
+- *RFP (rational fraction polynomial)*: a denominator common to all FRFs. Good damping, but the diagram is
+  more scattered, and weakly excited or very close modes can be missed.
+- *LSCE / PTD (time domain)*: linear prediction of the impulse responses. For clean data and few modes;
+  the most sensitive to noise.
+- *ERA (time domain, state space)*: eigensystem realization from the impulse responses. Strong for weakly
+  excited and close modes in noise.
+- *Subspace (frequency domain)*: a state-space model directly from the FRFs. Similar to ERA, but works with
+  any frequency spacing. LSCE/PTD and ERA need evenly spaced lines, so they cannot use a logarithmic
+  stepped sine.
 - A pole is *stable* (green circle) if its frequency and damping changed by less than the limits under
   /Stable if/ since the next lower order, and *frequency stable* (triangle) if only the frequency did.
 - *Shapes*: complex modes or real (normal) modes. The residuals represent the modes below (/low/) and
