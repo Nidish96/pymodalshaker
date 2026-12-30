@@ -1,7 +1,7 @@
 #+TITLE: pymodalshaker --- User Manual and Technical Documentation
 #+SUBTITLE: PySide6 + NI-DAQmx application for shaker modal testing with NI CompactDAQ
 #+AUTHOR: The pymodalshaker authors
-#+DATE: Version 0.1.0b1 (first beta), 4 November 2026
+#+DATE: Version 0.1.0b1 (first beta), manual of 30 December 2026
 #+LANGUAGE: en
 #+OPTIONS: toc:2 num:t ^:{} H:4 broken-links:mark
 #+STARTUP: overview
@@ -16,6 +16,10 @@
 #+LATEX_HEADER: \newunicodechar{Ω}{\ensuremath{\Omega}}
 #+LATEX_HEADER: \newunicodechar{β}{\ensuremath{\beta}}
 #+LATEX_HEADER: \newunicodechar{η}{\ensuremath{\eta}}
+#+LATEX_HEADER: \newunicodechar{ζ}{\ensuremath{\zeta}}
+#+LATEX_HEADER: \newunicodechar{ω}{\ensuremath{\omega}}
+#+LATEX_HEADER: \newunicodechar{▲}{\ensuremath{\blacktriangle}}
+#+LATEX_HEADER: \newunicodechar{▼}{\ensuremath{\blacktriangledown}}
 #+LATEX_HEADER: \newunicodechar{π}{\ensuremath{\pi}}
 #+LATEX_HEADER: \newunicodechar{φ}{\ensuremath{\varphi}}
 #+LATEX_HEADER: \newunicodechar{→}{\ensuremath{\rightarrow}}
@@ -56,8 +60,8 @@ This document is both a *user manual* (how to set up and run a test, step by ste
 screenshots) and the *technical documentation* of the tool (what it measures, how each controller
 and estimator works, what is saved, and what to watch for on the hardware).
 
-All screenshots were taken in /simulation mode/ (Section [[*Simulation mode]]): the application drives
-a software shaker and a three-mode structure, so the numbers in the pictures are illustrative. On
+All screenshots show the light theme (/View → Dark mode/ switches) and were taken in /simulation mode/ (Section [[*Simulation mode]]): the application drives
+a software shaker and a three-mode structure, so the numbers in the pictures are illustrative. The pictures of the Modal Fitting, Mode Shapes and Sensor Placement tabs use example files. On
 real hardware the same screens show your own channels and data. The window title shows the
 application version; this manual describes version *0.1.0b1*.
 
@@ -84,8 +88,11 @@ It offers four *excitation suites*:
 | Harmonic           | One base frequency with a list of harmonics (amplitude and phase each), fixed or controlled with a quasi-Newton (Broyden) controller | Time data only (TDMS), control log                                                 |
 | Phase Quadrature   | For each drive level the frequency is tracked to phase quadrature (or to maximum abs(H1), reference-free)              | Amplitude-dependent resonance (backbone), H1 at resonance, harmonics, time data    |
 
-** The six tabs
-The window has six tabs that follow the order of a test:
+** The tabs
+The window has six tabs that follow the order of a test. For planning, a tab 0 can be added in front:
+- *Sensor Placement* (tab 0, /Tools → Sensor placement wizard…/) --- where to put sensors and shaker, from the modes
+  of an FE model (Section [[*Sensor placement wizard]]).
+
 1. *Channel Setup* --- one row per sensor (Section [[*Channel Setup]]).
 2. *Output Setup* --- the drive channel, the suite and its settings, block size and sampling rate,
    external trigger (Section [[*Output Setup: common settings]] and the suite chapters).
@@ -97,8 +104,6 @@ The window has six tabs that follow the order of a test:
    (Section [[*Modal Fitting]]).
 6. *Mode Shapes* --- the shapes on the structure, and their expansion on an FE mesh
    (Section [[*Mode Shapes and SEREP]]).
-
-/Tools → Sensor placement wizard…/ adds tab 0, which helps to plan the sensors before the test (Section [[*Sensor placement]]).
 
 The suite is chosen *only* on the Output Setup tab. The Measurement tab and the Data Viewer then
 show only what applies to that suite.
@@ -154,6 +159,8 @@ QT_QPA_PLATFORM=xcb python -m pymodalshaker
 #+end_src
 
 * Quick start
+If you have an FE model, plan the sensors first with /Tools → Sensor placement wizard…/ (Section [[*Sensor placement wizard]]).
+
 1. *Channel Setup*: add one row per sensor, tick *On*, set the physical channel, name, node,
    direction, sensor type and sensitivity. Tick *Reference* on the drive-point force sensor.
 2. *Output Setup*: choose the AO channel and a *drive limit*; choose the *suite* and fill in its
@@ -164,6 +171,107 @@ QT_QPA_PLATFORM=xcb python -m pymodalshaker
 4. Watch the live data and the controller. *Stop* fades the drive out smoothly and keeps what was
    measured so far.
 5. When the run finishes it opens in the *Data Viewer*.
+
+* Sensor placement wizard
+The wizard answers two questions before a test: where should the sensors go, and does the shaker or hammer excite all
+modes there? It needs an FE result with mode shapes (=.rmed= or =.med=); without one, start with the next section.
+
+#+CAPTION: /Tools → Sensor placement wizard…/ adds tab 0 in front of the others.
+#+NAME: fig:wizard-menu
+#+ATTR_LATEX: :width 0.75\textwidth
+[[file:images/32_wizard_menu.png]]
+
+** Step by step
+1. Open the wizard ([[fig:wizard-menu]]) and load the FE model with /Open FE result…/.
+2. Tick the modes that the test shall measure.
+3. Set the number of sensors and their direction, then press *Estimate sensor locations* ([[fig:placement]]).
+4. Look at the verdict at the top right, and move, add or delete sensors on page /4 · Sensors/.
+5. Add the shaker or hammer on page /5 · Inputs/ and check that no mode is hardly excited ([[fig:placement-in]]).
+6. Press /Use in tab 6/ to take the plan over as test nodes ([[fig:placement-use]]), or save it as a list.
+7. Mount the sensors, and enter the same node numbers and directions on the Channel Setup tab.
+
+#+CAPTION: Sensor placement: model, modes, settings and sensors (left), estimated places on the benefit map (centre), AutoMAC and the effect of the number of sensors (right).
+#+NAME: fig:placement
+#+ATTR_LATEX: :width \textwidth
+[[file:images/30_sensor_placement.png]]
+
+From the mode shapes of the FE model the wizard estimates where few sensors can measure all modes and tell them apart.
+The FE model is shared with the Mode Shapes tab: a file
+opened in one tab is there in the other. Closing tab 0 keeps the sensors until the program ends or another model is opened.
+
+** Settings
+- /Modes to measure/: tick them, or type for example =7-10, 14=. Default: the first ten elastic modes.
+- /Sensors/: the total number. To tell all modes apart it takes at least as many measured directions as
+  modes; with fewer the program warns and gives the best places for what is there. 1.5 times as many is a good start.
+- /Measure/: the direction of the sensors. /Best of X, Y, Z/ chooses one global axis for every place.
+- /Place on/: the whole surface, or a node or element group of the FE model.
+- /Distance/: the smallest distance between two sensors, in percent of the model size.
+
+** Methods
+- /Effective independence/ (Kammer 1991) removes the candidate that contributes least to the independence of the modes,
+  again and again, until the wanted number is left. The usual choice.
+- /EfI, weighted by response/ also takes the average driving-point residue \(\sum\phi^2/\omega\) into account, so it
+  avoids places that hardly move.
+- /QR decomposition/ (Schedlinski and Link 1996) picks the largest independent places one after the other.
+- /MinMAC/ (Carne and Dohrmann 1995) adds the place that gives the smallest off-diagonal AutoMAC.
+
+None of them guarantees the best possible set, and they know only the FE model: accessibility, sensor mass and cables are
+up to you.
+
+** Quality
+/What am I looking at?/ explains the plots in a few lines. The AutoMAC compares the modes with each other at the sensors only. A large value off the diagonal means that the test
+cannot tell these two modes apart. The lower plot shows the largest of these values for other numbers of sensors; click on it to
+choose a number. /Good/ means at most 0.1 with a condition number below 5, /Usable/ at most 0.25 and below 20. These limits are rules
+of thumb. The /Benefit map/ colours the surface by what one more sensor would add there.
+
+#+CAPTION: /FE mode/ shows the selected mode with the sensors on it: sensors at places that hardly move add little for this mode.
+#+NAME: fig:placement-mode
+#+ATTR_LATEX: :width \textwidth
+[[file:images/34_placement_fe_mode.png]]
+
+The button /FE mode/ animates the mode selected in the table ([[fig:placement-mode]]).
+
+** Adjusting
+- Drag a sensor over the model to move it. /Add by click/ adds sensors. Node and direction can also be changed in the table.
+- The order of the rows is the numbering. Drag rows, use ▲ and ▼, or /Order/ (by clicking on the model, around or along an
+  axis, reverse). Selecting, deleting and undo work as in the Mode Shapes tab.
+- /Weight/ in the table tells how much depends on a sensor: near 1, the modes cannot be told apart without it.
+- /Keep/: the next estimate does not change this sensor. It is ticked when you add or change a sensor yourself.
+- /Not here/ deletes the selected sensors and excludes the places around them from the next estimate.
+
+** Inputs
+#+CAPTION: Page /Inputs/: a shaker pushing into the part at sensor 8. The column /Input/ shows how well each mode is excited, and the input map where another input would help.
+#+NAME: fig:placement-in
+#+ATTR_LATEX: :width \textwidth
+[[file:images/33_placement_inputs.png]]
+
+The page /Inputs/ holds the positions of the shaker or hammer. /Add by click/ and choose the direction of the force:
+along the surface normal (-Normal pushes into the part), a global axis or any vector. Drag an input to move it.
+- The column /Input/ of the mode table shows how much a mode moves at the best input along the force, in percent of its
+  largest motion. Below 10 % the mode is hardly excited; the input is then close to a node line of this mode.
+- The /Input map/ colours the surface by the weakest mode: yellow places excite all modes to measure. With an input
+  selected, it shows the best places for this one.
+- /Sensor at input/ puts a sensor there that measures along the force. Such a drive point is needed to scale the mode
+  shapes to unit modal mass.
+The inputs do not change the estimated sensor locations.
+
+** Using the plan
+#+CAPTION: The plan as test nodes 1 to 12 on the Mode Shapes tab, with local axes (X red, Y green, Z blue) and the input 8-X.
+#+NAME: fig:placement-use
+#+ATTR_LATEX: :width \textwidth
+[[file:images/35_placement_in_shapes.png]]
+
+/Use in tab 6/ makes the sensors the test nodes 1, 2, … of the Mode Shapes tab and takes the inputs along. After the test, the
+modes picked on the Modal Fitting tab appear on these nodes, if the channels have the same node numbers and directions.
+A sensor along the surface normal has its local X axis there, so its channel is +X.
+
+** Node lists
+<<sec:lists>>
+/Save list…/ writes the sensors and inputs as CSV, one row per measured direction: type, number, FE node, coordinates
+and global direction. /Load list…/ (or dropping the file) reads it again, in this tab or in the Mode Shapes tab. Other
+files work too: only FE node numbers, or the columns node, x, y, z, with or without a header line. If a node number
+does not fit the coordinates, the nearest node is used. A loaded list replaces the present one; Ctrl+Z brings that
+back. Loaded sensors are ticked at /Keep/.
 
 * Channel Setup
 #+CAPTION: Channel Setup. One row per input channel; the reference is the drive-point force sensor. Rows 5–7 show the pressure, custom and strain-gauge types.
@@ -248,7 +356,7 @@ Measurement tab follows this choice.
   but add latency (which slows the closed-loop controllers); 2–3 is a good default.
 
 ** Check the sampling rate with the hardware
-#+CAPTION: /Check with hardware/: DAQmx coerced the requested 10000 Hz to 10240 Hz for this module combination; the output rate matches; rates every module supports exactly are listed as links.
+#+CAPTION: /Check with hardware/, example result: DAQmx coerced the requested 10000 Hz to 10240 Hz for this module combination; the output rate matches; rates every module supports exactly are listed as links.
 #+NAME: fig:rate
 #+ATTR_LATEX: :width \textwidth :placement [H]
 [[file:images/27_rate_check.png]]
@@ -474,7 +582,7 @@ With /If control fails: Ask me/ the drive is held at a safe level and a dialog o
   phase plot shows \(\varphi_h - h\,\varphi_{\mathrm{ref},1}\). Orders that were above Nyquist at every
   frequency are greyed out (/above Nyquist, not measured/).
 
-#+CAPTION: Strobed view during the dwell at 260 Hz: three blocks folded onto one period with the fitted Fourier series.
+#+CAPTION: Strobed view at 260 Hz: the last blocks folded onto one period with the fitted Fourier series.
 #+NAME: fig:stepped-strobe
 #+ATTR_LATEX: :width \textwidth :placement [H]
 [[file:images/13_meas_stepped_strobe.png]]
@@ -953,69 +1061,6 @@ and 55, global directions). For the expanded shapes of a 3-D solid the program a
 model or only on the surface. The full model has all nodes, and in =.vtu= files the volume elements. If only the surface was
 imported, the FE file is read again for this, so it must still be in its place. /More → Save geometry…/ keeps the sensors, lines, basis and the path of the FE file.
 
-* Sensor placement
-#+CAPTION: Sensor placement: model, modes, settings and sensors (left), estimated places on the benefit map (centre), AutoMAC and the effect of the number of sensors (right).
-#+NAME: fig:placement
-#+ATTR_LATEX: :width \textwidth
-[[file:images/30_sensor_placement.png]]
-
-/Tools → Sensor placement wizard…/ opens tab 0 ([[fig:placement]]). From the mode shapes of an FE model it estimates
-where few sensors can measure all modes and tell them apart. The FE model is shared with the Mode Shapes tab: a file
-opened in one tab is there in the other. Closing tab 0 keeps the sensors until the program ends or another model is opened.
-
-** Settings
-- /Modes to measure/: tick them, or type for example =7-10, 14=. Default: the first ten elastic modes.
-- /Sensors/: the total number. To tell all modes apart it takes at least as many measured directions as
-  modes; with fewer the program warns and gives the best places for what is there. 1.5 times as many is a good start.
-- /Measure/: the direction of the sensors. /Best of X, Y, Z/ chooses one global axis for every place.
-- /Place on/: the whole surface, or a node or element group of the FE model.
-- /Distance/: the smallest distance between two sensors, in percent of the model size.
-
-** Methods
-- /Effective independence/ (Kammer 1991) removes the candidate that contributes least to the independence of the modes,
-  again and again, until the wanted number is left. The usual choice.
-- /EfI, weighted by response/ also takes the average driving-point residue \(\sum\phi^2/\omega\) into account, so it
-  avoids places that hardly move.
-- /QR decomposition/ (Schedlinski and Link 1996) picks the largest independent places one after the other.
-- /MinMAC/ (Carne and Dohrmann 1995) adds the place that gives the smallest off-diagonal AutoMAC.
-
-None of them guarantees the best possible set, and they know only the FE model: accessibility, sensor mass and cables are
-up to you.
-
-** Quality
-/What am I looking at?/ explains the plots in a few lines. The AutoMAC compares the modes with each other at the sensors only. A large value off the diagonal means that the test
-cannot tell these two modes apart. The lower plot shows the largest of these values for other numbers of sensors; click on it to
-choose a number. /Good/ means at most 0.1 with a condition number below 5, /Usable/ at most 0.25 and below 20. These limits are rules
-of thumb. The /Benefit map/ colours the surface by what one more sensor would add there.
-
-** Adjusting
-- Drag a sensor over the model to move it. /Add by click/ adds sensors. Node and direction can also be changed in the table.
-- The order of the rows is the numbering. Drag rows, use ▲ and ▼, or /Order/ (by clicking on the model, around or along an
-  axis, reverse). Selecting, deleting and undo work as in the Mode Shapes tab.
-- /Weight/ in the table tells how much depends on a sensor: near 1, the modes cannot be told apart without it.
-- /Keep/: the next estimate does not change this sensor. It is ticked when you add or change a sensor yourself.
-- /Not here/ deletes the selected sensors and excludes the places around them from the next estimate.
-- /Use in tab 6/ makes the sensors the test nodes 1, 2, … of the Mode Shapes tab. A sensor along the surface normal
-  has its local X axis there.
-
-** Inputs
-The page /Inputs/ holds the positions of the shaker or hammer. /Add by click/ and choose the direction of the force:
-along the surface normal (-Normal pushes into the part), a global axis or any vector. Drag an input to move it.
-- The column /Input/ of the mode table shows how much a mode moves at the best input along the force, in percent of its
-  largest motion. Below 10 % the mode is hardly excited; the input is then close to a node line of this mode.
-- The /Input map/ colours the surface by the weakest mode: yellow places excite all modes to measure. With an input
-  selected, it shows the best places for this one.
-- /Sensor at input/ puts a sensor there that measures along the force. Such a drive point is needed to scale the mode
-  shapes to unit modal mass.
-The inputs do not change the estimated sensor locations.
-
-** Node lists
-<<sec:lists>>/Save list…/ writes the sensors and inputs as CSV, one row per measured direction: type, number, FE node, coordinates
-and global direction. /Load list…/ (or dropping the file) reads it again, in this tab or in the Mode Shapes tab. Other
-files work too: only FE node numbers, or the columns node, x, y, z, with or without a header line. If a node number
-does not fit the coordinates, the nearest node is used. A loaded list replaces the present one; Ctrl+Z brings that
-back. Loaded sensors are ticked at /Keep/.
-
 * Hardware notes
 - *Delta-sigma rates.* NI 9234/9232/9250/9235/9236/9260 support only discrete rates (master
   timebase ÷ 256 ÷ n). Modules in one task share one timebase. The NI 9234 (13.1072 MHz) and the NI
@@ -1095,6 +1140,7 @@ pymodalshaker/
   fe.py              MED files, sensor axes, SEREP expansion, MAC
   placement.py       optimal sensor placement, excitation by the inputs
   nodelist.py        lists of sensors and inputs as CSV
+  workspace.py       workspace files: state of all tabs
   export.py          UFF 58 and TDMS writers
   gui/               PySide6 tabs and widgets
 #+end_example
