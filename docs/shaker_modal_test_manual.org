@@ -230,7 +230,8 @@ up to you.
 /What am I looking at?/ explains the plots in a few lines. The AutoMAC compares the modes with each other at the sensors only. A large value off the diagonal means that the test
 cannot tell these two modes apart. The lower plot shows the largest of these values for other numbers of sensors; click on it to
 choose a number. /Good/ means at most 0.1 with a condition number below 5, /Usable/ at most 0.25 and below 20. These limits are rules
-of thumb. The /Benefit map/ colours the surface by what one more sensor would add there.
+of thumb. The /Benefit map/ colours the surface by what one more sensor would add there; the colour bar
+beside the model gives the values (1 = best place).
 
 #+CAPTION: /FE mode/ shows the selected mode with the sensors on it: sensors at places that hardly move add little for this mode.
 #+NAME: fig:placement-mode
@@ -257,7 +258,8 @@ The page /Inputs/ holds the positions of the shaker or hammer. /Add by click/ an
 along the surface normal (-Normal pushes into the part), a global axis or any vector. Drag an input to move it.
 - The column /Input/ of the mode table shows how much a mode moves at the best input along the force, in percent of its
   largest motion. Below 10 % the mode is hardly excited; the input is then close to a node line of this mode.
-- The /Input map/ colours the surface by the weakest mode: yellow places excite all modes to measure. With an input
+- The /Input map/ colours the surface by the weakest mode: yellow places excite all modes to measure. The colour bar
+  gives the motion of that mode at the input, in percent of its largest motion. With an input
   selected, it shows the best places for this one.
 - /Sensor at input/ puts a sensor there that measures along the force. Such a drive point is needed to scale the mode
   shapes to unit modal mass.

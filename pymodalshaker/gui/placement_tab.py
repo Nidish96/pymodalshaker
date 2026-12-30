@@ -40,7 +40,16 @@ itself, always 1. <b>You want everything else dark.</b></p>
 gets flat, more sensors hardly help. Red diamond: your sensors now. Dashed line: the number set on the left.</p>
 <p><b>Colours on the model (benefit map)</b><br>Where one more sensor would help: yellow = most, dark = little. In the
 <i>FE mode</i> display they show how much the mode moves instead. On the <i>Inputs</i> page, yellow is where a shaker or
-hammer excites all modes to measure; dark places are near a node line of some mode.</p>"""
+hammer excites all modes to measure; dark places are near a node line of some mode. The bar beside the model
+gives the values.</p>"""
+
+SCALE = ["0", "0.25", "0.5", "0.75", "1"]                       # labels of a relative colour bar
+
+
+def percent(low: float, high: float) -> List[str]:
+    """Labels of a colour bar from `low` to `high` (0…1) in percent."""
+    n = 0 if high - low >= 0.1 else 1 if high - low >= 0.01 else 2
+    return [f"{100 * x:.{n}f} %" for x in np.linspace(low, high, 5)]
 
 
 class PlacementTab(QWidget):
@@ -328,6 +337,10 @@ class PlacementTab(QWidget):
                               "that the test cannot tell these two modes apart.")
         self.mac_img = pg.ImageItem(axisOrder="row-major")
         self.p_mac.addItem(self.mac_img)
+        self.mac_bar = pg.ColorBarItem(values=(0, 1), colorMap="viridis", width=12, interactive=False,
+                                       label="AutoMAC (1 = look the same)")
+        self.mac_bar.setImageItem(self.mac_img, insert_in=self.p_mac.getPlotItem())
+        self.p_mac.getPlotItem().layout.setContentsMargins(1, 9, 1, 1)      # room for the top label of the bar
         self.mac_text: List[pg.TextItem] = []
         self.p_num = plot("Max. AutoMAC", "Number of sensors")
         self.p_num.getAxis("left").enableAutoSIPrefix(False)
@@ -1020,7 +1033,6 @@ class PlacementTab(QWidget):
             return
         n = len(self.target)
         self.mac_img.setImage(q.automac, levels=(0, 1))
-        self.mac_img.setLookupTable(pg.colormap.get("viridis").getLookupTable(nPts=256))
         self.mac_img.setRect(-0.5, -0.5, n, n)
         self.p_mac.setXRange(-0.5, n - 0.5, padding=0)
         self.p_mac.setYRange(-0.5, n - 0.5, padding=0)
@@ -1101,13 +1113,15 @@ class PlacementTab(QWidget):
             v.scale = 0.01 * self.amp.value() * size / (mag.max() or 1)
             color = cmap.map(mag / (mag.max() or 1), mode="float")
             v.text = f"FE mode {j + 1} · {abs(m.freqs[j]):.2f} Hz" + ("" if j in self.target else " · not a mode to measure")
+            v.bar = ("Motion (1 = largest of this mode)", SCALE)
         elif self.benefit.isChecked() and self._phi is not None:
             if self.pages.currentIndex() == 1:
-                g, v.text = self._input_map()
+                g, v.text, v.bar = self._input_map()
             else:
                 g = placement.gain(self._phi, placement.rows(self._phi, self.spots, self._normals), self._direction(),
                                    self._normals)
                 v.text = "Yellow: one more sensor adds most"
+                v.bar = ("Benefit of one more sensor (1 = best place)", SCALE)
             color = cmap.map(g, mode="float")
             ok = np.zeros(len(points), bool)
             ok[self._candidates()] = True
@@ -1177,13 +1191,17 @@ class PlacementTab(QWidget):
         g = placement.drive_map(self.model.phi[self.target], self._peak[self.target], one, there, self._normals)
         what = f"input F{rows[0] + 1}" if len(rows) == 1 else "one more input" if rest else "an input"
         name = one.direction.replace("-", "−")
+        title = "Weakest mode: motion at the input, % of its largest"
         if not rest:
-            return g / (g.max() or 1), f"Yellow: {what} there ({name}) excites all modes to measure"
+            top = float(g.max()) or 1.0
+            return g / top, f"Yellow: {what} there ({name}) excites all modes to measure", (title, percent(0, top))
         low = float(there.max(axis=0).min())            # the weakest mode without it
         if g.max() - low < 0.02:
-            return 0 * g, f"The other input{'s excite' if len(rest) > 1 else ' excites'} the modes as well without " \
-                          f"{what} ({name})"
-        return (g - low).clip(0) / (g.max() - low), f"Yellow: {what} there ({name}) helps the weakest mode most"
+            low = min(low, 0.98)
+            return (g - low) / (1 - low), f"The other input{'s excite' if len(rest) > 1 else ' excites'} the modes as well without " \
+                          f"{what} ({name})", (title, percent(low, 1))
+        return (g - low).clip(0) / (g.max() - low), f"Yellow: {what} there ({name}) helps the weakest mode most", \
+            (title, percent(low, float(g.max())))
 
     # ------------------------------------------------------------------ results
     def _use(self):
