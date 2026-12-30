@@ -241,6 +241,15 @@ beside the model gives the values (1 = best place).
 The button /FE mode/ animates the mode selected in the table ([[fig:placement-mode]]).
 
 ** Adjusting
+#+CAPTION: /Top 10 %/ after nine sensors placed by hand: the pink nodes are the best places for the next one.
+#+NAME: fig:placement-top
+#+ATTR_LATEX: :width \textwidth
+[[file:images/39_placement_top.png]]
+
+- *Top 10 %* ([[fig:placement-top]]) marks the best tenth of the possible nodes for the next sensor in pink. The marks follow every change, so you
+  can place sensors one by one: switch on /Add by click/ and click a pink node, then look at the new marks. On the
+  page /Inputs/ they show the best nodes for an input. Places with a sensor, places excluded with /Not here/ and
+  places outside /Place on/ are never marked.
 - Drag a sensor over the model to move it. /Add by click/ adds sensors. Node and direction can also be changed in the table.
 - The order of the rows is the numbering. Drag rows, use ▲ and ▼, or /Order/ (by clicking on the model, around or along an
   axis, reverse). Selecting, deleting and undo work as in the Mode Shapes tab.

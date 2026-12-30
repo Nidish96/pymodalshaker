@@ -42,8 +42,9 @@ gets flat, more sensors hardly help. Red diamond: your sensors now. Dashed line:
 <i>FE mode</i> display they show how much the mode moves instead. On the <i>Inputs</i> page they show the score: how well a
 shaker or hammer there excites all modes to measure together (geometric mean of their motions). Dark places move little or
 are near node lines of several modes. Modes that are hardly excited are listed below the inputs. The bar beside the model
-gives the values.</p>"""
+gives the values. <i>Top 10 %</i> marks the best nodes in pink.</p>"""
 
+TOP = 0.1                                                       # share of the nodes marked by "Top 10 %"
 SCALE = ["0", "0.25", "0.5", "0.75", "1"]                       # labels of a relative colour bar
 
 
@@ -300,6 +301,13 @@ class PlacementTab(QWidget):
         self.benefit.setToolTip("Colour of the surface: how much one more sensor would add there (yellow = most).\n"
                                 "On the Inputs page: how well an input there would excite all modes to measure.")
         self.benefit.toggled.connect(self._draw)
+        self.b_top = QPushButton("Top 10 %")
+        self.b_top.setCheckable(True)
+        self.b_top.setToolTip("Mark the best tenth of the possible nodes for the next sensor (on the Inputs page: for an input).\n"
+                              "The marks follow every sensor you add, move or delete.")
+        self.b_top.setStyleSheet("QPushButton:checked { background: palette(highlight); color: palette(highlighted-text) } "
+                                 "QPushButton { padding: 4px 10px }")
+        self.b_top.toggled.connect(self._draw)
         self.amp = QSlider(Qt.Horizontal)
         self.amp.setRange(1, 50)
         self.amp.setValue(12)
@@ -314,6 +322,8 @@ class PlacementTab(QWidget):
         b_view.setMenu(m)
         h.addSpacing(10)
         h.addWidget(self.benefit)
+        h.addSpacing(8)
+        h.addWidget(self.b_top)
         h.addSpacing(10)
         self.amp_label = QLabel("Amplitude ")
         h.addWidget(self.amp_label)
@@ -463,7 +473,7 @@ class PlacementTab(QWidget):
                 "method": self.method}
 
     def _look(self) -> dict:
-        return {"page": self.pages, "display": self.display, "benefit": self.benefit, "amplitude": self.amp}
+        return {"page": self.pages, "display": self.display, "benefit": self.benefit, "top": self.b_top, "amplitude": self.amp}
 
     def state(self) -> dict:
         m, p = self.model, self.plan
@@ -1094,6 +1104,7 @@ class PlacementTab(QWidget):
     def _play(self):
         mode = self.display.checkedId() == 1            # each display shows its own controls
         self.benefit.setVisible(not mode)
+        self.b_top.setVisible(not mode)
         for x in (self.amp_label, self.amp):
             x.setVisible(mode)
         if self.view is not None:
@@ -1109,7 +1120,7 @@ class PlacementTab(QWidget):
             v.update()
             return
         mode = self.display.checkedId() == 1 and m.phi is not None and self.t_modes.currentRow() >= 0
-        points, size, disp, color = m.points, m.size, None, None
+        points, size, disp, color, top = m.points, m.size, None, None, ()
         cmap = pg.colormap.get("viridis")
         if mode:
             j = self.t_modes.currentRow()
@@ -1119,20 +1130,28 @@ class PlacementTab(QWidget):
             color = cmap.map(mag / (mag.max() or 1), mode="float")
             v.text = f"FE mode {j + 1} · {abs(m.freqs[j]):.2f} Hz" + ("" if j in self.target else " · not a mode to measure")
             v.bar = ("Motion (1 = largest of this mode)", SCALE)
-        elif self.benefit.isChecked() and self._phi is not None:
+        elif (self.benefit.isChecked() or self.b_top.isChecked()) and self._phi is not None:
+            useful = True
             if self.pages.currentIndex() == 1:
-                g, v.text, v.bar = self._input_map()
+                g, v.text, v.bar, useful = self._input_map()
             else:
                 g = placement.gain(self._phi, placement.rows(self._phi, self.spots, self._normals), self._direction(),
                                    self._normals)
                 v.text = "Yellow: one more sensor adds most"
                 v.bar = ("Benefit of one more sensor (1 = best place)", SCALE)
-            color = cmap.map(g, mode="float")
-            ok = np.zeros(len(points), bool)
-            ok[self._candidates()] = True
-            color[~ok, :3] = QColor(C.gray).getRgbF()[:3]
-            if not ok[m.on_surface].all():
-                v.text += " · grey: not possible"
+            if self.b_top.isChecked() and useful:
+                top = self._top(g)
+            if self.benefit.isChecked():
+                color = cmap.map(g, mode="float")
+                ok = np.zeros(len(points), bool)
+                ok[self._candidates()] = True
+                color[~ok, :3] = QColor(C.gray).getRgbF()[:3]
+                if not ok[m.on_surface].all():
+                    v.text += " · grey: not possible"
+            else:
+                v.bar = None
+                if useful:
+                    v.text = ""
         base = np.array(QColor("#59616a" if C.dark else "#c3ccd4").getRgbF())
         edge = QColor("#15171a" if C.dark else "#3b4652")
         for name, kind, idx in (("surface", TRIANGLES, m.surface.tris), ("edges", LINES, m.surface.edges),
@@ -1142,6 +1161,8 @@ class PlacementTab(QWidget):
                 v.set_layer(name, kind, points[i], edge if name == "edges" else np.tile(base, (len(i), 1)) if color is None
                             else color[i], None if disp is None else disp[i], size=3.0 if name == "beams" else 1.0,
                             alpha=0.25 if name == "edges" else 1.0, pull=0.0 if kind == TRIANGLES else 1e-4)
+        if len(top):
+            v.set_layer("top", POINTS, points[top], C.pink, size=9, pull=8e-4)
         if self.spots:
             at = np.array([s.node for s in self.spots])
             chosen, done = self.t_spots.chosen(), self.t_spots.numbered()
@@ -1182,12 +1203,26 @@ class PlacementTab(QWidget):
             v.pick_points = np.zeros((0, 3))            # dragging rotates
             v.text = (f"Click sensor number {self.t_spots.clicked_count + 1} · Backspace: undo · "
                       "Esc or right-click: finish")
+        elif len(top):
+            v.text += (" · " if v.text else "") + f"Pink: the best 10 % of the nodes ({len(top)})"
         v.drawing = ordering
         v.setCursor(Qt.CrossCursor if self.b_add.isChecked() or self.b_add_in.isChecked() or ordering else Qt.OpenHandCursor)
         v.update()
 
+    def _top(self, g: np.ndarray) -> np.ndarray:
+        """The best tenth of the possible nodes in the map `g`; places in use do not count."""
+        if self.pages.currentIndex() == 1:              # a single selected input is the one to be moved
+            rows = self.t_in.chosen()
+            used = [d.node for r, d in enumerate(self.drives) if len(rows) != 1 or r != rows[0]]
+        else:
+            used = [s.node for s in self.spots]
+        free = np.setdiff1d(self._candidates(), used)
+        best = free[np.argsort(-g[free], kind="stable")[:int(np.ceil(TOP * len(free)))]]
+        return best[g[best] > 0]
+
     def _input_map(self):
-        """Colours of the Inputs page: a further input, or another place for the selected one."""
+        """Colours of the Inputs page: a further input, or another place for the selected one. Returns the values, the
+        text, the colour bar, and whether an input helps at all."""
         rows = self.t_in.chosen()
         one = self.drives[rows[0]] if len(rows) == 1 else Drive(0, "-Normal" if len(self.model.surface.tris) else "Z")
         rest = [d for r, d in enumerate(self.drives) if len(rows) != 1 or r != rows[0]]
@@ -1199,14 +1234,14 @@ class PlacementTab(QWidget):
         title = "Score: excitation of all modes together"
         if not rest:
             top = float(g.max()) or 1.0
-            return g / top, f"Yellow: {what} there ({name}) excites the modes to measure best", (title, percent(0, top))
+            return g / top, f"Yellow: {what} there ({name}) excites the modes to measure best", (title, percent(0, top)), True
         low = float(placement.score(there.max(axis=0)))  # without it
         if g.max() - low < 0.02:
             low = min(low, 0.98)
             return (g - low) / (1 - low), f"The other input{'s excite' if len(rest) > 1 else ' excites'} the modes as well without " \
-                          f"{what} ({name})", (title, percent(low, 1))
+                          f"{what} ({name})", (title, percent(low, 1)), False
         return (g - low).clip(0) / (g.max() - low), f"Yellow: {what} there ({name}) raises the score most", \
-            (title, percent(low, float(g.max())))
+            (title, percent(low, float(g.max()))), True
 
     # ------------------------------------------------------------------ results
     def _use(self):
