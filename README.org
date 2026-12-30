@@ -129,6 +129,9 @@ instead of a PyInstaller build, put the path printed by =which pymodalshaker= in
 - To see the app's console output while debugging, build without =--windowed=.
 
 * Workflow
+With an FE model, /Tools → Sensor placement wizard.../ (tab 0) first helps to plan where sensors and shaker go. See
+/Sensor placement/ below.
+
 1. *Channel Setup*: one row per sensor. Set the physical channel, name, *node* and *direction*
    (both are written to the UFF file), sensor type, sensitivity, units, range, IEPE current and coupling.
    Tick *Reference* on the drive-point force sensor. Every other enabled channel becomes one FRF.
