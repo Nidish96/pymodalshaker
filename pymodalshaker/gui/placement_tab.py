@@ -39,8 +39,9 @@ itself, always 1. <b>You want everything else dark.</b></p>
 <p><b>Max. AutoMAC curve</b><br>The worst cell off the diagonal, for different numbers of sensors. Lower is better; where it
 gets flat, more sensors hardly help. Red diamond: your sensors now. Dashed line: the number set on the left.</p>
 <p><b>Colours on the model (benefit map)</b><br>Where one more sensor would help: yellow = most, dark = little. In the
-<i>FE mode</i> display they show how much the mode moves instead. On the <i>Inputs</i> page, yellow is where a shaker or
-hammer excites all modes to measure; dark places are near a node line of some mode. The bar beside the model
+<i>FE mode</i> display they show how much the mode moves instead. On the <i>Inputs</i> page they show the score: how well a
+shaker or hammer there excites all modes to measure together (geometric mean of their motions). Dark places move little or
+are near node lines of several modes. Modes that are hardly excited are listed below the inputs. The bar beside the model
 gives the values.</p>"""
 
 SCALE = ["0", "0.25", "0.5", "0.75", "1"]                       # labels of a relative colour bar
@@ -249,11 +250,12 @@ class PlacementTab(QWidget):
         return s
 
     def _build_inputs(self):
-        self.t_in = t = SensorTable(["No.", "FE node", "Force", "Weakest"], lambda: self.model.points[
+        self.t_in = t = SensorTable(["No.", "FE node", "Force", "Score"], lambda: self.model.points[
             [d.node for d in self.drives]] if self.drives else np.zeros((0, 3)))
         for c, tip in ((NODE, "Type another node number, or drag the input on the model"),
                        (DIR, "Direction of the force. Normal: outwards, -Normal: into the part"),
-                       (3, "The mode to measure that this input excites least, in percent of the best place")):
+                       (3, "How well this input alone excites the modes to measure: geometric mean of their motions at the input,\n"
+                           "each in percent of its largest motion. Point at a value to see the weakest mode.")):
             t.horizontalHeaderItem(c).setToolTip(tip)
         t.horizontalHeader().setSectionResizeMode(DIR, QHeaderView.Stretch)
         t.itemChanged.connect(self._drive_edited)
@@ -964,12 +966,14 @@ class PlacementTab(QWidget):
         t.blockSignals(True)
         t.setRowCount(n)
         for r, d in enumerate(self.drives):
-            weak = ""
+            rate = weak = ""
             if len(e) and self.target:
                 j = self.target[int(np.argmin(e[r, self.target]))]
-                weak = f"{100 * e[r, j]:.0f} % ({j + 1})"
-            for c, text in ((NUM, f"F{r + 1}"), (NODE, str(m.ids[d.node])), (3, weak)):
+                rate = f"{100 * placement.score(e[r, self.target]):.0f} %"
+                weak = f"Weakest: mode {j + 1} ({100 * e[r, j]:.0f} %)"
+            for c, text in ((NUM, f"F{r + 1}"), (NODE, str(m.ids[d.node])), (3, rate)):
                 it = QTableWidgetItem(text)
+                it.setToolTip(weak if c == 3 else "")
                 it.setTextAlignment(Qt.AlignCenter)
                 if c != NODE:
                     it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
@@ -1004,13 +1008,14 @@ class PlacementTab(QWidget):
             q.setItem(r, 2, it)
         q.blockSignals(False)
         if not n:
-            text = "Where the shaker or hammer acts. Yellow on the model: an input there excites all modes to measure."
+            text = "Where the shaker or hammer acts. Yellow on the model: best place for all modes to measure together."
         elif not len(best) or not self.target:
             text = ""
         else:
             lost = [j for j in self.target if best[j] < WEAK]
             j = self.target[int(np.argmin(best[self.target]))]
-            text = (f"<span style='color:{C.red}'>Hardly excited: mode{'s' if len(lost) > 1 else ''} "
+            text = f"Score {100 * placement.score(best[self.target]):.0f} %. " + (
+                    f"<span style='color:{C.red}'>Hardly excited: mode{'s' if len(lost) > 1 else ''} "
                     f"{fe.format_modes(lost)}.</span> Move the input or add one." if lost else
                     f"<span style='color:{C.ok}'>All modes to measure are excited</span>, mode {j + 1} least "
                     f"({100 * best[j]:.0f} %).")
@@ -1191,16 +1196,16 @@ class PlacementTab(QWidget):
         g = placement.drive_map(self.model.phi[self.target], self._peak[self.target], one, there, self._normals)
         what = f"input F{rows[0] + 1}" if len(rows) == 1 else "one more input" if rest else "an input"
         name = one.direction.replace("-", "−")
-        title = "Weakest mode: motion at the input, % of its largest"
+        title = "Score: excitation of all modes together"
         if not rest:
             top = float(g.max()) or 1.0
-            return g / top, f"Yellow: {what} there ({name}) excites all modes to measure", (title, percent(0, top))
-        low = float(there.max(axis=0).min())            # the weakest mode without it
+            return g / top, f"Yellow: {what} there ({name}) excites the modes to measure best", (title, percent(0, top))
+        low = float(placement.score(there.max(axis=0)))  # without it
         if g.max() - low < 0.02:
             low = min(low, 0.98)
             return (g - low) / (1 - low), f"The other input{'s excite' if len(rest) > 1 else ' excites'} the modes as well without " \
                           f"{what} ({name})", (title, percent(low, 1))
-        return (g - low).clip(0) / (g.max() - low), f"Yellow: {what} there ({name}) helps the weakest mode most", \
+        return (g - low).clip(0) / (g.max() - low), f"Yellow: {what} there ({name}) raises the score most", \
             (title, percent(low, float(g.max())))
 
     # ------------------------------------------------------------------ results
