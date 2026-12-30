@@ -78,6 +78,10 @@ cDAQ-9174) and acquires any number of sensors on analog input (AI) modules (e.g.
 *continuously and gap-free*. Input and output run as continuous DAQmx tasks that start together; one
 output block is queued for every input block read, so no samples are missed or repeated.
 
+Before the test it helps to place the sensors (Section [[*Sensor placement wizard]]). After the test it fits modes to the
+measured FRFs (Section [[*Modal Fitting]]), animates the mode shapes on the structure and expands them on an FE model
+with SEREP (Section [[*Mode Shapes and SEREP]]).
+
 It offers four *excitation suites*:
 
 #+ATTR_LATEX: :environment longtable :align p{3.0cm}p{6.0cm}p{5.8cm}
@@ -171,6 +175,10 @@ If you have an FE model, plan the sensors first with /Tools → Sensor placement
 4. Watch the live data and the controller. *Stop* fades the drive out smoothly and keeps what was
    measured so far.
 5. When the run finishes it opens in the *Data Viewer*.
+6. *Modal Fitting* (random and stepped-sine runs): set the band, switch on *Stabilization diagram*, click the poles of
+   the modes, then /Refine/ and /Save modes…/ (Section [[*Modal Fitting]]).
+7. *Mode Shapes*: open the FE result, place the test nodes, and compare the measured, expanded and FE shapes
+   (Section [[*Mode Shapes and SEREP]]). Without an FE model, type the coordinates of the nodes.
 
 * Sensor placement wizard
 The wizard answers two questions before a test: where should the sensors go, and does the shaker or hammer excite all
@@ -899,7 +907,12 @@ the file on the tab or paste its path. If the file does not say whether the resp
 velocity or displacement, the tab asks you to set /FRF type/.
 
 ** Labels
-*Labels…* changes the names, node IDs and directions of the responses and references. Type them, paste a
+#+CAPTION: /Labels…/: names, node IDs and directions of the channels. The line below the table shows the drive points.
+#+NAME: fig:labels
+#+ATTR_LATEX: :width 0.6\textwidth
+[[file:images/37_modal_labels.png]]
+
+*Labels…* ([[fig:labels]]) changes the names, node IDs and directions of the responses and references. Type them, paste a
 column of node IDs (Ctrl+V), or number the selected responses (or all) from a first node with a step;
 references at a renumbered node follow it. The dialog shows which references have a drive point. The poles
 and picked modes are kept, the shapes are scaled anew, and saved modes carry the new labels. The labels
@@ -935,11 +948,30 @@ FRFs/ keep the measured direction and the measured data.
    FRFs, labels, band and settings, so you can pick, remove and refine further. If the FRFs were moved, the program
    asks for them.
 
-The button *Tips/Tricks* opens a small window with good practice for modal fitting. It can stay open while you work.
-
 Picked modes are kept when the band moves, so a wide range can be fitted band by band. Modes inside the
 current band are fitted over it, the others over the band they were picked in; overlapping bands are
 merged, and separate bands are fitted independently.
+
+** Good practice
+#+CAPTION: Two close modes at 75 and 78 Hz, zoomed with Shift+drag: two CMIF curves and two separate columns of stable poles. The response below shows only a shoulder at 75 Hz.
+#+NAME: fig:close
+#+ATTR_LATEX: :width \textwidth
+[[file:images/36_modal_close_modes.png]]
+
+The button *Tips/Tricks* shows this advice in a window that can stay open while you work.
+- *Check the data first*: fit only where the coherence is good. A peak at 50/60 Hz or a multiple may be mains hum.
+- *Strongest mode first*: fit the highest CMIF peak, then the next highest. After each pick the synthesized curve
+  should come closer to the measured one; where it still misses, a mode is missing.
+- *Small bands*: a few modes at a time, with the limits in the valleys, never on a peak.
+- *Pick from straight columns* of green circles, where the column has just settled. High orders also fit noise.
+- *Close modes* ([[fig:close]]): with several references, two CMIF curves that peak together mean two modes. Zoom in and look for
+  two columns side by side.
+- *Doubtful mode*: try a second method. Look at several responses, not only the best one.
+- *Residuals*: keep both on; they stand for the modes outside the band.
+- *MPC*: with light damping it should be close to 1. A low value points to noise, a poor pole or a close mode that was missed.
+- *Refine last*, when every visible mode in the band is picked. If a mode then moves a lot, one is probably missing.
+- *Damping needs resolution*: a peak is about \(2\zeta f\) wide (1 % at 100 Hz: 2 Hz). With fewer than about 5 frequency
+  lines across it, measure again with longer blocks.
 
 ** Methods
 No method is best for all data. If two of them agree on a mode, it is most likely real.
@@ -994,8 +1026,20 @@ The algorithms follow SDynPy (Sandia National Laboratories, GPL v3).
 #+ATTR_LATEX: :width \textwidth
 [[file:images/29_mode_shapes.png]]
 
-The tab uses the modes picked on the Modal Fitting tab and follows every change there. /More → Open saved modes…/
+The tab ([[fig:shapes]]) shows the measured mode shapes on the structure and expands them from the few sensors to the whole FE mesh
+with SEREP. It uses the modes picked on the Modal Fitting tab and follows every change there. /More → Open saved modes…/
 takes a saved modal model (=.json=) instead.
+
+** Step by step
+1. Pick the modes on the Modal Fitting tab, or open saved modes.
+2. Load the FE result with /Open FE result…/.
+3. Place the test nodes on the mesh: click them, add a group, load a node list, or take them over from the wizard with
+   /Use in tab 6/. The numbers must be the node IDs of the channels.
+4. Check the local axes in the display /Geometry/, and connect the nodes with /Lines/.
+5. Look at the display /Test/. It uses only the measured data, so a wrong number or sign shows up here.
+6. Tick the FE modes of the basis, clearly fewer than measured directions.
+7. Compare: /Overlay/, the column /Match/ and the MAC.
+8. Save the expanded shapes for ParaView or as UFF.
 
 ** FE model
 /Open FE result…/ reads a MED file (=.rmed=, =.med=) of Code_Aster / Salome-Meca: mesh, node and element groups,
@@ -1054,7 +1098,12 @@ modes at the measured directions \(\Phi_a\) and on all nodes \(\Phi_n\):
 - Closely spaced FE modes, such as the pairs of a round part, share the MAC between them.
 
 ** Display and saving
-/Overlay/ shows the expanded shape with the measured motion (orange) and the expansion in the same directions
+#+CAPTION: The displays, for test mode 4: /Geometry/ with the local axes (top left), /Test/ with the measured motion of the sensors (top right), /Expanded/ with SEREP on the whole mesh (bottom left), and /FE/ with one FE mode of the basis (bottom right).
+#+NAME: fig:views
+#+ATTR_LATEX: :width 0.8\textwidth :placement [H]
+[[file:images/38_shapes_views.png]]
+
+Figure [[fig:views]] shows the displays. /Overlay/ shows the expanded shape with the measured motion (orange) and the expansion in the same directions
 (blue): the closer the two, the better. Drag to rotate, Shift + drag to move, use the wheel to zoom.
 /Save/ writes the expanded or the test shapes with their mesh as =.vtu= (ParaView) or =.uff= (datasets 15, 82
 and 55, global directions). For the expanded shapes of a 3-D solid the program asks whether to save them on the full
